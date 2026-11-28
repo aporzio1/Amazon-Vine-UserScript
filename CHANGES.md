@@ -1,5 +1,10 @@
 # Amazon Vine Price Display - Change Log
 
+## Version 1.53.13 - Continue With The Next Saved Search
+
+- **Feature**: On the last page of a saved search, pressing → or clicking the disabled Next control opens the next saved search in saved-list order instead of dead-ending.
+- **Behavior**: Searches typed by hand keep Amazon's default last-page behavior, and the final saved search still stops rather than wrapping around.
+
 ## Version 1.53.12 - Persist Seen State Before Price Fetch
 
 - **Fix**: Vine items are marked seen and persisted before starting price lookups, so navigation or a failed request cannot make them reappear as unseen.

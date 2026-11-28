@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Amazon Vine Price Display
 // @namespace    http://tampermonkey.net/
-// @version      1.53.12
+// @version      1.53.13
 // @description  Displays product prices on Amazon Vine items with color-coded indicators and caching
 // @author       Andrew Porzio
 // @updateURL    https://raw.githubusercontent.com/aporzio1/Amazon-Vine-UserScript/main/amazon-vine-price-display.user.js
@@ -3948,6 +3948,57 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
     return url.href;
   }
 
+  // Saved-search chaining: when the current saved search has no next page, a
+  // "next" attempt (→ or the disabled Next control) opens the next saved
+  // search in list order. A search whose results fit on one page renders no
+  // pagination at all, so it counts as its own last page. Searches typed by
+  // hand match no saved term, so they keep Amazon's default behavior; the
+  // final saved search stops instead of wrapping around.
+  function isVineItemsPage() {
+    return /\/vine-items(\/|$)/.test(window.location.pathname);
+  }
+
+  function hasEnabledNextPage() {
+    const nextLink = findPageLink(CONFIG.NEXT_PAGE_SELECTORS);
+    // Same test infinite scroll uses: a control without an href cannot
+    // navigate, even when Vine leaves off the `a-disabled` class.
+    return !!(nextLink && nextLink.parentElement
+      && !nextLink.parentElement.classList.contains('a-disabled')
+      && nextLink.getAttribute('href'));
+  }
+
+  function advanceToNextSavedSearch() {
+    if (!isVineItemsPage() || hasEnabledNextPage()) return false;
+
+    const currentTerm = (new URLSearchParams(window.location.search).get('search') || '')
+      .trim()
+      .toLowerCase();
+    if (!currentTerm) return false;
+
+    const searches = normalizeSearches(getStorage(CONFIG.SAVED_SEARCHES_KEY, []));
+    const index = searches.findIndex(search => search.term.trim().toLowerCase() === currentTerm);
+    if (index === -1 || index + 1 >= searches.length) return false;
+
+    console.log(`[Vine] Last page of "${searches[index].name}" — opening saved search "${searches[index + 1].name}"`);
+    window.location.href = savedSearchUrl(searches[index + 1].term);
+    return true;
+  }
+
+  function setupSavedSearchChaining() {
+    if (!isVineItemsPage()) return;
+    // On the last page Amazon renders the Next control disabled and without
+    // an href, so a click there is the user trying to go past the last page.
+    // A working Next keeps its default navigation (advance returns false).
+    document.addEventListener('click', (e) => {
+      if (!(e.target instanceof Element)) return;
+      if (!e.target.closest('.a-pagination .a-last, .a-pagination a[aria-label="Next page"]')) return;
+      if (advanceToNextSavedSearch()) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    }, true);
+  }
+
   async function syncSearchesWithSupabase() {
     const localSearches = normalizeSearches(getStorage(CONFIG.SAVED_SEARCHES_KEY, []));
     const localTimestamp = getStorage(CONFIG.SAVED_SEARCHES_TIMESTAMP_KEY, 0);
@@ -6216,6 +6267,8 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
         if (btn && !btn.parentElement.classList.contains('a-disabled')) {
           e.preventDefault();
           btn.click();
+        } else if (e.key === 'ArrowRight' && advanceToNextSavedSearch()) {
+          e.preventDefault();
         }
       }
     };
@@ -6326,6 +6379,7 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
       if (window.location.href.startsWith('https://www.amazon.com/vine/vine-items')) {
         createColorFilterUI();
         setupInfiniteScroll();
+        setupSavedSearchChaining();
       }
     }
 
