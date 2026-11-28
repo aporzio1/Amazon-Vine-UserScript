@@ -50,7 +50,9 @@ This is a userscript version of the Amazon Vine Price Display extension. It work
 - **Caching**: Caches prices for 7 days to avoid repeated fetches
 - **Unavailable Prices**: Remembers seen items even when Amazon exposes no reliable price, displays a "Price unavailable" badge, and retries the lookup after 12 hours
 - **Cache Indicator**: Shows 📦 icon for cached prices
-- **Saved Searches**: Save favorite search terms for quick 1-click access
+- **Saved Searches**: Save favorite search terms for quick 1-click access;
+  on a saved search's last page, **→** (or the disabled Next control) opens the
+  next saved search in list order
 - **Cloud Sync**: Sign in with Google to sync your price cache, saved searches, and keywords between devices
 - **Keyboard Shortcuts**: Navigate faster with keyboard shortcuts—double-tap V to open tools, ESC to close, arrow keys for pagination
 - **Settings UI**: Access settings from the "Vine Tools" link in the header navigation
@@ -80,6 +82,10 @@ This is a userscript version of the Amazon Vine Price Display extension. It work
 3. **Access Settings**: Click the "Vine Tools" link in the header navigation on any Amazon Vine page
 4. **Saved Searches**: Use the "Saved Searches" tab to add, rename (click ✏️),
    delete (click 🗑️ twice), and reorder (drag the ⋮⋮ handle) favorite terms.
+   On a saved search's last page, pressing **→** or clicking the disabled
+   **Next** control opens the next saved search in list order; searches typed
+   by hand keep Amazon's default last-page behavior, and the final saved
+   search stops.
 5. **Configure Price Ranges**: Set custom minimum prices for Green, Yellow, and Red categories in the "Price Settings" tab
 6. **AI Provider**: Select OpenAI, DeepSeek, or Claude in "Price Settings" and add the corresponding API key to enable AI review generation
 7. **Hide Cached Items**: Toggle the checkbox to hide items you've already viewed (cached prices)
