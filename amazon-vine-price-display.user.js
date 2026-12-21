@@ -1904,9 +1904,14 @@
       if (allItems.length === 0) return;
 
       // Do not advance while fresh prices or cloud confirmations are pending.
-      if (activeFetches.size > 0 || pendingCacheConfirmations.size > 0) return;
+      const workPending = () => activeFetches.size > 0 || pendingCacheConfirmations.size > 0;
+      if (workPending()) return;
 
-      const allHidden = allItems.every(item => isTileAdvanceSafe(tileStates.get(item)));
+      const everyTileSkippable = () => {
+        const items = findVineItems();
+        return items.length > 0 && items.every(item => isTileAdvanceSafe(tileStates.get(item)));
+      };
+      const allHidden = everyTileSkippable();
       if (!allHidden) {
         // This page has something to look at, so the unattended run is over.
         writeAutoAdvanceStreak(0);
@@ -1935,7 +1940,10 @@
       const dwell = CONFIG.AUTO_ADVANCE_DWELL_MIN_MS
         + Math.random() * (CONFIG.AUTO_ADVANCE_DWELL_MAX_MS - CONFIG.AUTO_ADVANCE_DWELL_MIN_MS);
       setTimeout(() => {
-        if (settingsModal || !nextButton.isConnected) {
+        // The page can change during the dwell (a filter toggle, the
+        // setting being switched off, Vine Tools opening) — check again.
+        if (settingsModal || !autoAdvance || getInfiniteScroll() || !nextButton.isConnected
+          || workPending() || !everyTileSkippable()) {
           autoAdvanceNavigating = false;
           return;
         }
@@ -2029,6 +2037,8 @@
   const INFINITE_ROOT_MARGIN_PX = 800;
   let infiniteGrid = null;
   let infiniteContinueTimer = null;
+  let infiniteThrottledLoads = 0; // consecutive loads Amazon throttled
+  const INFINITE_MAX_THROTTLED_LOADS = 3;
   const onInfiniteUserScroll = () => { loadsSinceScroll = 0; };
 
   function getInfiniteScroll() {
@@ -2096,7 +2106,12 @@
 
   function clearInfiniteLoadMore() {
     const button = document.getElementById('vine-infinite-load-more');
-    if (button) button.remove();
+    if (!button) return;
+    button.remove();
+    if (infiniteSentinel) {
+      infiniteSentinel.style.removeProperty('text-align');
+      infiniteSentinel.style.removeProperty('padding');
+    }
   }
 
   // At the no-scroll chain cap the sentinel used to go silent; offer a manual
@@ -2111,9 +2126,11 @@
     button.addEventListener('click', () => {
       loadsSinceScroll = 0;
       lastInfiniteLoadAt = 0;
-      button.remove();
+      clearInfiniteLoadMore();
       if (infiniteGrid) loadNextPageInline(infiniteGrid);
     });
+    infiniteSentinel.style.textAlign = 'center';
+    infiniteSentinel.style.padding = '16px 0';
     infiniteSentinel.appendChild(button);
   }
 
@@ -2172,17 +2189,24 @@
       const doc = new DOMParser().parseFromString(res.responseText, 'text/html');
       const fetchedPagination = doc.querySelector('.a-pagination');
 
+      // Look for tiles inside the fetched page's item grid only. The fallback
+      // tile selectors are generic Amazon markup, so a sign-in or error page
+      // could otherwise "match" and be appended as tiles. A page without the
+      // grid is a failed load, not the end of results. Document-wide lookup is
+      // kept only for Vine layouts whose live page has no grid either.
+      const gridSelector = '.vvp-items-grid, #vvp-items-grid';
+      const fetchedGrid = doc.querySelector(gridSelector);
+      if (!fetchedGrid && document.querySelector(gridSelector)) {
+        throw new Error('Next page did not contain a Vine item grid');
+      }
+      const tileRoot = fetchedGrid || doc;
       let newTiles = [];
       for (const selector of CONFIG.VINE_ITEM_SELECTORS) {
-        const found = doc.querySelectorAll(selector);
+        const found = tileRoot.querySelectorAll(selector);
         if (found.length > 0) { newTiles = Array.from(found); break; }
       }
-
-      // A sign-in or error page has no grid at all. Treat it as a failed load
-      // rather than consuming the page and announcing the end of results.
-      if (newTiles.length === 0 && !fetchedPagination
-        && !doc.querySelector('.vvp-items-grid, #vvp-items-grid')) {
-        throw new Error('Next page did not contain a Vine item grid');
+      if (newTiles.length === 0 && !fetchedGrid && !fetchedPagination) {
+        throw new Error('Next page did not contain Vine items or pagination');
       }
 
       // Vine reshuffles items between pages — skip tiles already on the page.
@@ -2224,6 +2248,7 @@
         livePagination.replaceWith(document.adoptNode(fetchedPagination));
       }
       try { history.replaceState(null, '', fetchedUrl); } catch (e) { /* ignore */ }
+      infiniteThrottledLoads = 0;
       nextPageHref = hasNext ? new URL(fetchedNext.getAttribute('href'), fetchedUrl).href : null;
       if (!nextPageHref) teardownInfiniteScroll('— End of results —');
 
@@ -2238,9 +2263,16 @@
           parseRetryAfterMs(err.responseHeaders),
           err.throttled ? 'robot check (infinite scroll)' : `HTTP ${status} (infinite scroll)`
         );
-        // No page was consumed — don't let the failed attempt count against
-        // the no-scroll chain cap.
-        loadsSinceScroll = Math.max(0, loadsSinceScroll - 1);
+        if (++infiniteThrottledLoads >= INFINITE_MAX_THROTTLED_LOADS) {
+          // Stop retrying on our own; the next attempt needs the user (a
+          // scroll or the Load more button).
+          infiniteThrottledLoads = 0;
+          loadsSinceScroll = INFINITE_MAX_CHAIN;
+        } else {
+          // No page was consumed — don't let the failed attempt count
+          // against the no-scroll chain cap.
+          loadsSinceScroll = Math.max(0, loadsSinceScroll - 1);
+        }
       } else {
         console.error('[Vine] Infinite scroll load failed:', err);
       }
