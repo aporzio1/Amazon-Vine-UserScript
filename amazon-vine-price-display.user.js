@@ -75,7 +75,7 @@
     CACHE_FLUSH_DEBOUNCE: 5000, // coalesce cache writes for 5s of idle...
     CACHE_FLUSH_MAX_WAIT: 15000, // ...but never delay a pending write past 15s
     REQUEST_TIMEOUT: 60000, // default cap for gmFetch requests (AI generation can be slow)
-    SYNC_REQUEST_TIMEOUT: 30000, // cap for a single Supabase request
+    SYNC_REQUEST_TIMEOUT: 120000, // generous: a full cache transfer can be large; the grid has its own shorter deadline
     INITIAL_SYNC_MAX_WAIT: 5000, // render the grid from the local cache if the startup sync takes longer
     MAX_CACHE_SIZE: 50000,
     MAX_RETRIES: 3,
@@ -3944,7 +3944,12 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
         // before the upload. Callers that only need the remote state (the
         // startup grid render) can proceed without waiting for the RPC.
         setCache(mergedCache);
-        onRemoteMerged();
+        try {
+          onRemoteMerged();
+        } catch (error) {
+          // A render problem must not abort the upload half of the sync.
+          console.error('[Vine Sync] Remote-merge callback failed:', error);
+        }
       }
       return { payload: mergedCache, count: Object.keys(mergedCache).length };
     }, async (mergedCache) => {
@@ -5684,11 +5689,17 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
   function addStyle(css) {
     if (typeof GM_addStyle !== 'undefined') {
       GM_addStyle(css);
-    } else {
-      const style = document.createElement('style');
-      style.textContent = css;
-      (document.head || document.documentElement).appendChild(style);
+      return;
     }
+    const target = document.head || document.documentElement;
+    if (!target) {
+      // Injected at document-start before any element exists.
+      document.addEventListener('DOMContentLoaded', () => addStyle(css), { once: true });
+      return;
+    }
+    const style = document.createElement('style');
+    style.textContent = css;
+    target.appendChild(style);
   }
 
   addStyle(`
@@ -6488,7 +6499,9 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
 
   if (document.readyState === 'loading') {
     startEarlyCacheRevisionProbe();
-    document.addEventListener('DOMContentLoaded', init);
+    // Yield a task so Amazon's own DOMContentLoaded handlers run first, as
+    // they did when this script was injected at document-idle.
+    document.addEventListener('DOMContentLoaded', () => setTimeout(init, 0));
   } else {
     init();
   }
