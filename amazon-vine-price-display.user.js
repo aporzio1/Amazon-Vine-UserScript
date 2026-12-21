@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Amazon Vine Price Display
 // @namespace    http://tampermonkey.net/
-// @version      1.53.13
+// @version      1.53.15
 // @description  Displays product prices on Amazon Vine items with color-coded indicators and caching
 // @author       Andrew Porzio
 // @updateURL    https://raw.githubusercontent.com/aporzio1/Amazon-Vine-UserScript/main/amazon-vine-price-display.user.js
@@ -24,7 +24,7 @@
 // @connect      api.github.com
 // @connect      gist.githubusercontent.com
 // @inject-into  content
-// @run-at       document-idle
+// @run-at       document-start
 // ==/UserScript==
 
 (function () {
@@ -74,6 +74,9 @@
     SYNC_MIN_INTERVAL: 30 * 60 * 1000, // 30 min — min gap between auto-syncs
     CACHE_FLUSH_DEBOUNCE: 5000, // coalesce cache writes for 5s of idle...
     CACHE_FLUSH_MAX_WAIT: 15000, // ...but never delay a pending write past 15s
+    REQUEST_TIMEOUT: 60000, // default cap for gmFetch requests (AI generation can be slow)
+    SYNC_REQUEST_TIMEOUT: 120000, // generous: a full cache transfer can be large; the grid has its own shorter deadline
+    INITIAL_SYNC_MAX_WAIT: 5000, // render the grid from the local cache if the startup sync takes longer
     MAX_CACHE_SIZE: 50000,
     MAX_RETRIES: 3,
     RETRY_BASE_DELAY: 1000,
@@ -260,7 +263,7 @@
   }
 
   // ---- Network helpers (shared across AI, Supabase, and product-page fetches) ----
-  function gmFetch({ method = 'GET', url, headers, data }) {
+  function gmFetch({ method = 'GET', url, headers, data, timeout = CONFIG.REQUEST_TIMEOUT }) {
     let requestData = data;
     let uploadedSeenMarkers = null;
     if (url.includes('/rest/v1/rpc/replace_vine_sync_document') && typeof data === 'string') {
@@ -328,7 +331,14 @@
             reject(err);
           }
         },
-        onerror: () => reject(new Error(`Network error: ${url}`))
+        onerror: () => reject(new Error(`Network error: ${url}`)),
+        // Without these a stalled connection never settles the promise, which
+        // would hold the startup grid gate and the cache-sync lock forever.
+        ontimeout: () => reject(new Error(
+          `Network error: timed out after ${Math.round(timeout / 1000)}s: ${url}`
+        )),
+        onabort: () => reject(new Error(`Network error: request aborted: ${url}`)),
+        ...(timeout > 0 ? { timeout } : {})
       });
     });
   }
@@ -338,23 +348,34 @@
       && /Firefox\//i.test(navigator.userAgent);
   }
 
-  async function corsFetch({ method = 'GET', url, headers, data }) {
+  async function corsFetch({ method = 'GET', url, headers, data, timeout = CONFIG.REQUEST_TIMEOUT }) {
+    const controller = timeout > 0 && typeof AbortController === 'function'
+      ? new AbortController()
+      : null;
+    const abortTimer = controller ? setTimeout(() => controller.abort(), timeout) : null;
     let response;
+    let responseText;
     try {
       response = await fetch(url, {
         method,
         headers,
         ...(data != null ? { body: data } : {}),
+        ...(controller ? { signal: controller.signal } : {}),
         mode: 'cors',
         credentials: 'omit'
       });
+      responseText = await response.text();
     } catch (cause) {
-      const error = new Error(`Network error: ${cause.message || url}`);
+      const detail = controller && controller.signal.aborted
+        ? `timed out after ${Math.round(timeout / 1000)}s: ${url}`
+        : (cause.message || url);
+      const error = new Error(`Network error: ${detail}`);
       error.cause = cause;
       throw error;
+    } finally {
+      if (abortTimer) clearTimeout(abortTimer);
     }
 
-    const responseText = await response.text();
     const normalized = {
       status: response.status,
       statusText: response.statusText || '',
@@ -372,7 +393,8 @@
     // Firefox Android userscript sandboxes can fail GM_xmlhttpRequest after an
     // OAuth popup. Supabase permits CORS, and Gecko's Xray view supplies the
     // unmodified native fetch implementation in this isolated content realm.
-    return isFirefoxAndroid() ? corsFetch(options) : gmFetch(options);
+    const bounded = { timeout: CONFIG.SYNC_REQUEST_TIMEOUT, ...options };
+    return isFirefoxAndroid() ? corsFetch(bounded) : gmFetch(bounded);
   }
 
   // Parse a `Retry-After` header value (seconds or HTTP-date) into a millisecond delay.
@@ -1123,6 +1145,15 @@
     }
   }
 
+  function appendCloudPendingIndicator(badge) {
+    const pendingIndicator = document.createElement('span');
+    pendingIndicator.className = 'vine-pending-indicator';
+    pendingIndicator.textContent = '⏳';
+    pendingIndicator.title = 'Not yet saved to Cloud Sync';
+    pendingIndicator.style.marginLeft = '4px';
+    badge.appendChild(pendingIndicator);
+  }
+
   function createPriceBadge(priceData, isCached, isSeen, color) {
     const label = formatPriceLabel(priceData);
     const isRange = priceData.priceMax != null && priceData.priceMax > priceData.price;
@@ -1715,28 +1746,34 @@
                   approx: priceData.approx || undefined
                 });
 
-                // Connected devices do not display a fresh result until the
-                // cloud-backed cache write has been acknowledged.
-                const renderConfirmedPrice = () => {
-                  s.isCached = true;
-                  // Keep a newly confirmed item visible for this session. Its
+                // Show the price right away. On connected devices the badge
+                // carries a pending marker until the cloud-backed cache write
+                // is acknowledged; only then does it gain the cached marker
+                // that signals the item is safe to leave behind.
+                const renderPrice = (cloudPending) => {
+                  s.isCached = !cloudPending;
+                  // Keep a newly fetched item visible for this session. Its
                   // confirmed cache entry is seen, so the next session can hide it.
                   s.seen = priorIsSeen;
                   s.seenPersisted = true;
-                  const badge = createPriceBadge(priceData, true, priorIsSeen, color);
+                  const badge = createPriceBadge(priceData, !cloudPending, priorIsSeen, color);
+                  if (cloudPending) appendCloudPendingIndicator(badge);
                   attachExternalLinks(badge, asin, getTileTitle(item));
                   attachBadgeToTile(item, badge);
-                  applyColorFilter(item, color);
-                  scheduleSortRefresh();
                 };
+                renderPrice(cacheWrite.cloudPending);
                 if (cacheWrite.cloudPending) {
                   pendingCacheConfirmations.set(asin, {
                     timestamp: cacheWrite.timestamp,
-                    onConfirmed: renderConfirmedPrice
+                    onConfirmed: () => {
+                      renderPrice(false);
+                      // Auto-advance waits on pending confirmations.
+                      checkAndAutoAdvance();
+                    }
                   });
-                } else {
-                  renderConfirmedPrice();
                 }
+                applyColorFilter(item, color);
+                scheduleSortRefresh();
               });
             } else {
               // Genuine no-price result (not a throttle abort): remember it so
@@ -3890,7 +3927,7 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
     }, 0);
   }
 
-  async function syncCacheWithSupabaseNow() {
+  async function syncCacheWithSupabaseNow({ onRemoteMerged } = {}) {
     // Include writes that were queued before sync began without creating a
     // second upload. Writes arriving later are detected by the generation.
     flushCacheUpdates(false);
@@ -3902,6 +3939,18 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
       flushCacheUpdates(false);
       const localCache = await getCacheAsync();
       const mergedCache = mergeCacheEntries(remoteCache, localCache);
+      if (typeof onRemoteMerged === 'function') {
+        // The merge is a superset of the local cache, so it is safe to store
+        // before the upload. Callers that only need the remote state (the
+        // startup grid render) can proceed without waiting for the RPC.
+        setCache(mergedCache);
+        try {
+          onRemoteMerged();
+        } catch (error) {
+          // A render problem must not abort the upload half of the sync.
+          console.error('[Vine Sync] Remote-merge callback failed:', error);
+        }
+      }
       return { payload: mergedCache, count: Object.keys(mergedCache).length };
     }, async (mergedCache) => {
       // Never overwrite local writes that landed between the merge and RPC.
@@ -3916,10 +3965,12 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
     return result;
   }
 
-  function syncCacheWithSupabase() {
+  // `options.onRemoteMerged` only applies when this call starts the sync; a
+  // caller joining an in-flight sync should also wait on the returned promise.
+  function syncCacheWithSupabase(options) {
     if (cacheSyncPromise) return cacheSyncPromise;
 
-    const syncPromise = syncCacheWithSupabaseNow();
+    const syncPromise = syncCacheWithSupabaseNow(options);
     cacheSyncPromise = syncPromise;
     syncPromise.then(
       () => {
@@ -5638,11 +5689,17 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
   function addStyle(css) {
     if (typeof GM_addStyle !== 'undefined') {
       GM_addStyle(css);
-    } else {
-      const style = document.createElement('style');
-      style.textContent = css;
-      (document.head || document.documentElement).appendChild(style);
+      return;
     }
+    const target = document.head || document.documentElement;
+    if (!target) {
+      // Injected at document-start before any element exists.
+      document.addEventListener('DOMContentLoaded', () => addStyle(css), { once: true });
+      return;
+    }
+    const style = document.createElement('style');
+    style.textContent = css;
+    target.appendChild(style);
   }
 
   addStyle(`
@@ -6278,6 +6335,31 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
     console.log('[Vine] Keyboard navigation ready');
   }
 
+  function isVinePageUrl() {
+    return window.location.href.includes('/vine/') ||
+      window.location.hostname.includes('vine.amazon.com');
+  }
+
+  // The script is injected at document-start so this small revision probe can
+  // overlap Amazon's own page load. Everything that touches the page still
+  // waits for DOMContentLoaded in init().
+  let earlyCacheRevisionProbe = null;
+
+  function startEarlyCacheRevisionProbe() {
+    try {
+      if (!isVinePageUrl()) return;
+      const hashParams = new URLSearchParams((window.location.hash || '').slice(1));
+      if (hashParams.get('vine_sync_auth') === '1') return;
+      if (!isSupabaseSyncConfigured() || !getStoredSyncSession()) return;
+      if (getStorage(CONFIG.CACHE_SYNC_REVISION_KEY, null) === null) return;
+      earlyCacheRevisionProbe = fetchCacheSyncRevision();
+      // init() awaits and reports the outcome; avoid an unhandled rejection.
+      earlyCacheRevisionProbe.catch(() => { });
+    } catch (e) {
+      earlyCacheRevisionProbe = null;
+    }
+  }
+
   // Initialize
   function init() {
     // Google can isolate an OAuth popup with COOP, which severs window.opener.
@@ -6286,8 +6368,7 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
     if (captureSyncAuthFallback()) return;
 
     // Check if we're on a Vine page
-    const isVinePage = window.location.href.includes('/vine/') ||
-      window.location.hostname.includes('vine.amazon.com');
+    const isVinePage = isVinePageUrl();
 
     // Only run Vine-specific features on Vine pages
     if (isVinePage) {
@@ -6302,22 +6383,39 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
       const hasCloudSync = isSupabaseSyncConfigured() && getStoredSyncSession();
       let initialCacheSyncPromise = null;
       if (hasCloudSync) {
+        let initialRenderDone = false;
+        const renderInitialOnce = () => {
+          if (initialRenderDone) return;
+          initialRenderDone = true;
+          processInitialVineItems();
+        };
+
         const syncInitialCache = async () => {
           const lastSync = getStorage(CONFIG.LAST_SYNC_KEY, 0) || 0;
           const lastRevision = getStorage(CONFIG.CACHE_SYNC_REVISION_KEY, null);
           const recentlySynced = (Date.now() - lastSync) < CONFIG.SYNC_MIN_INTERVAL;
-          if (pendingCacheUpdates.size === 0 && recentlySynced && lastRevision !== null) {
+          if (pendingCacheUpdates.size === 0 && lastRevision !== null) {
             try {
-              const remoteRevision = await fetchCacheSyncRevision();
+              const revisionProbe = earlyCacheRevisionProbe || fetchCacheSyncRevision();
+              earlyCacheRevisionProbe = null;
+              const remoteRevision = await revisionProbe;
               if (remoteRevision === lastRevision) {
-                console.log('Vine Price Display: Initial cache sync skipped (cloud unchanged)');
-                return null;
+                // The local cache already holds everything in the cloud, so
+                // the grid never needs to wait on a full transfer here.
+                renderInitialOnce();
+                if (recentlySynced) {
+                  console.log('Vine Price Display: Initial cache sync skipped (cloud unchanged)');
+                  return null;
+                }
+                console.log('Vine Price Display: Cloud unchanged; refreshing cache sync in the background');
               }
             } catch (err) {
               console.warn('Vine Price Display: Cache revision probe failed; performing full sync', err);
             }
           }
-          return syncCacheWithSupabase();
+          // Render as soon as the remote snapshot is merged into the local
+          // cache; the upload half of the sync does not affect what is shown.
+          return syncCacheWithSupabase({ onRemoteMerged: renderInitialOnce });
         };
 
         // Only the price cache gates the initial grid. These independent
@@ -6328,7 +6426,14 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
           setStorage(CONFIG.LAST_SYNC_KEY, Date.now());
         }).catch(err => {
           console.error('Vine Price Display: Initial cache sync failed; using local cache', err);
-        }).then(processInitialVineItems);
+        }).then(renderInitialOnce);
+
+        // Never let a slow cloud round trip hold the grid indefinitely.
+        setTimeout(() => {
+          if (initialRenderDone) return;
+          console.warn('Vine Price Display: Initial cache sync is slow; rendering from the local cache');
+          renderInitialOnce();
+        }, CONFIG.INITIAL_SYNC_MAX_WAIT);
       } else {
         processInitialVineItems();
       }
@@ -6393,7 +6498,10 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
   }
 
   if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', init);
+    startEarlyCacheRevisionProbe();
+    // Yield a task so Amazon's own DOMContentLoaded handlers run first, as
+    // they did when this script was injected at document-idle.
+    document.addEventListener('DOMContentLoaded', () => setTimeout(init, 0));
   } else {
     init();
   }
