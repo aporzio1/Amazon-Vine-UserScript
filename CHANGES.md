@@ -6,6 +6,8 @@
 - **Enhancement**: Auto-advance waits a short random interval before clicking Next, pauses with a notice after 25 consecutive pages, and never navigates while Vine Tools is open.
 - **Fix**: Infinite scroll keeps loading when an appended page is entirely hidden, after a failed load, or when a trigger lands inside the cooldown, instead of going silent until the next scroll.
 - **Feature**: When infinite scroll reaches its limit of pages loaded without a scroll, a "Load more results" button appears.
+- **Fix**: The infinite-scroll page limit now resets only on real user scrolling (wheel, touch, keyboard, or scrollbar drag), not on scroll events caused by tiles being hidden or re-sorted.
+- **Fix**: Auto-advance no longer fires on a page reached with the browser's Back or Forward button, so earlier pages stay reachable.
 - **Fix**: A robot-check, sign-in, or error page returned for the next page is treated as a failed load instead of being announced as the end of results.
 - **Fix**: HTTP 429 and 503 responses and robot checks during infinite scroll now trip the shared Amazon throttle, so price fetches pause too and retries back off instead of repeating every 30 seconds.
 - **Performance**: Rebuilding the hidden-tile styles is now linear in page size rather than quadratic.

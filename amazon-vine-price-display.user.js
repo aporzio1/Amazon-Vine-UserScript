@@ -175,6 +175,7 @@
       try { settingsModalPrevFocus.focus(); } catch (e) { /* focus target may have unmounted */ }
     }
     settingsModalPrevFocus = null;
+    checkAndAutoAdvance();
   }
 
   // Storage helpers with GM API fallback to localStorage
@@ -1872,6 +1873,18 @@
     } catch (e) { /* storage unavailable — pacing still applies per page */ }
   }
 
+  // Going Back to an all-seen page would otherwise auto-advance straight off
+  // it again, making earlier pages unreachable.
+  function isBackForwardNavigation() {
+    try {
+      if (typeof performance === 'undefined' || typeof performance.getEntriesByType !== 'function') return false;
+      const entry = performance.getEntriesByType('navigation')[0];
+      return !!(entry && entry.type === 'back_forward');
+    } catch (e) {
+      return false;
+    }
+  }
+
   function showAutoAdvancePausedNotice(pages) {
     if (document.getElementById('vine-auto-advance-notice')) return;
     const el = document.createElement('div');
@@ -1896,6 +1909,7 @@
       }
       if (!autoAdvance) return;
       if (autoAdvanceNavigating || autoAdvancePaused) return;
+      if (isBackForwardNavigation()) return;
       // Infinite scroll subsumes auto-advance: it keeps loading pages inline
       // while everything is hidden (see continueInfiniteScrollIfNeeded).
       if (getInfiniteScroll()) return;
@@ -2039,7 +2053,22 @@
   let infiniteContinueTimer = null;
   let infiniteThrottledLoads = 0; // consecutive loads Amazon throttled
   const INFINITE_MAX_THROTTLED_LOADS = 3;
-  const onInfiniteUserScroll = () => { loadsSinceScroll = 0; };
+  // The chain cap must only reset for the user. Hiding tiles, sort reorders
+  // and scroll anchoring all fire `scroll` events too, and now that all-hidden
+  // pages chain on their own, counting those would let the script page through
+  // the catalog unattended. A scroll counts only alongside recent real input.
+  const INFINITE_USER_INPUT_WINDOW_MS = 1500;
+  const INFINITE_INPUT_EVENTS = ['wheel', 'touchstart', 'touchmove', 'keydown'];
+  let lastInfiniteUserInputAt = 0;
+  let infinitePointerHeld = false; // scrollbar drags produce no wheel/touch/key events
+  const noteInfiniteUserInput = () => { lastInfiniteUserInputAt = Date.now(); };
+  const onInfinitePointerDown = () => { infinitePointerHeld = true; noteInfiniteUserInput(); };
+  const onInfinitePointerUp = () => { infinitePointerHeld = false; noteInfiniteUserInput(); };
+  const isInfiniteUserScrolling = () =>
+    infinitePointerHeld || Date.now() - lastInfiniteUserInputAt <= INFINITE_USER_INPUT_WINDOW_MS;
+  const onInfiniteUserScroll = () => {
+    if (isInfiniteUserScrolling()) loadsSinceScroll = 0;
+  };
 
   function getInfiniteScroll() {
     if (!infiniteScrollLoaded) {
@@ -2073,6 +2102,11 @@
     infiniteGrid = grid;
 
     window.addEventListener('scroll', onInfiniteUserScroll, { passive: true });
+    INFINITE_INPUT_EVENTS.forEach(type =>
+      window.addEventListener(type, noteInfiniteUserInput, { passive: true, capture: true }));
+    window.addEventListener('pointerdown', onInfinitePointerDown, { passive: true, capture: true });
+    window.addEventListener('pointerup', onInfinitePointerUp, { passive: true, capture: true });
+    window.addEventListener('pointercancel', onInfinitePointerUp, { passive: true, capture: true });
 
     infiniteScrollObserver = new IntersectionObserver((entries) => {
       if (entries.some(e => e.isIntersecting)) loadNextPageInline(grid);
@@ -2136,6 +2170,12 @@
 
   function teardownInfiniteScroll(endMessage) {
     window.removeEventListener('scroll', onInfiniteUserScroll);
+    INFINITE_INPUT_EVENTS.forEach(type =>
+      window.removeEventListener(type, noteInfiniteUserInput, { capture: true }));
+    window.removeEventListener('pointerdown', onInfinitePointerDown, { capture: true });
+    window.removeEventListener('pointerup', onInfinitePointerUp, { capture: true });
+    window.removeEventListener('pointercancel', onInfinitePointerUp, { capture: true });
+    infinitePointerHeld = false;
     if (infiniteContinueTimer) {
       clearTimeout(infiniteContinueTimer);
       infiniteContinueTimer = null;
