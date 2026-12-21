@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Amazon Vine Price Display
 // @namespace    http://tampermonkey.net/
-// @version      1.53.16
+// @version      1.53.17
 // @description  Displays product prices on Amazon Vine items with color-coded indicators and caching
 // @author       Andrew Porzio
 // @updateURL    https://raw.githubusercontent.com/aporzio1/Amazon-Vine-UserScript/main/amazon-vine-price-display.user.js
@@ -68,6 +68,8 @@
     SUPABASE_AUTH_CALLBACK_URL: 'https://amazon-vine-sync-auth.pages.dev/',
     SUPABASE_SYNC_TABLE: 'vine_sync_documents',
     LAST_ACTIVE_TAB_KEY: 'vine_last_active_tab',
+    GOLD_STATUS_KEY: 'vine_gold_status_snapshot',
+    GOLD_STATUS_UPDATED_KEY: 'vine_gold_status_updated_at',
     CACHE_DURATION: 7 * 24 * 60 * 60 * 1000, // 7 days
     NEGATIVE_CACHE_DURATION: 12 * 60 * 60 * 1000, // retry "no price" lookups after 12 hours
     APPROX_PRICE_TTL: 6 * 60 * 60 * 1000, // serve ~approx (parent/wrong-variant) prices from cache this long
@@ -4624,6 +4626,452 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
 
   // Stats dashboard — recomputed on every tab open in one pass over the cache
   // (which can hold tens of thousands of entries: counters only, no sorting).
+  function goldPeriodLabel(snapshot) {
+    if (!snapshot || !snapshot.periodStart) return 'evaluation period unknown';
+    const fmt = (iso) => {
+      const d = new Date(iso);
+      return Number.isNaN(d.getTime()) ? iso : d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+    };
+    let days = snapshot.daysRemaining;
+    if (typeof days !== 'number' && snapshot.periodEnd) {
+      const end = new Date(snapshot.periodEndExclusive || snapshot.periodEnd);
+      days = Math.ceil((end.getTime() - Date.now()) / (24 * 60 * 60 * 1000));
+    }
+    const left = typeof days === 'number' && days >= 0 ? ` (${days} days remaining)` : '';
+    return `${fmt(snapshot.periodStart)} – ${fmt(snapshot.periodEnd)}${left}`;
+  }
+
+  function renderGoldStatsSection(host, snapshot) {
+    if (!host) return;
+    host.replaceChildren();
+    const wrap = document.createElement('div');
+    wrap.className = 'vine-gold-wrap';
+
+    const head = document.createElement('div');
+    head.className = 'vine-gold-head';
+    const title = document.createElement('div');
+    title.className = 'vine-gold-title';
+    title.textContent = '🏆 Gold status';
+    head.appendChild(title);
+
+    if (!snapshot) {
+      const empty = document.createElement('div');
+      empty.className = 'vine-gold-note';
+      empty.textContent = 'No Gold snapshot yet. Refreshing from your Account and Orders pages… (open /vine/account once if this keeps failing)';
+      wrap.appendChild(head);
+      wrap.appendChild(empty);
+      host.appendChild(wrap);
+      return;
+    }
+
+    const verdict = goldStatusVerdict(snapshot);
+    const pill = document.createElement('span');
+    pill.className = 'vine-gold-pill ' + (verdict && verdict.onTrack ? 'ok' : verdict && verdict.atRisk ? 'risk' : 'unknown');
+    pill.textContent = !verdict ? 'Gold: unknown'
+      : verdict.onTrack ? 'On track for Gold ✓'
+      : verdict.atRisk ? 'Gold at risk ⚠'
+      : 'Gold: incomplete data';
+    head.appendChild(pill);
+    wrap.appendChild(head);
+
+    const sub = document.createElement('div');
+    sub.className = 'vine-gold-sub';
+    const tierText = snapshot.tier ? `${snapshot.tier} · ` : '';
+    const updated = snapshot.updatedAt ? new Date(snapshot.updatedAt) : null;
+    const updatedText = updated && !Number.isNaN(updated.getTime())
+      ? ` · updated ${updated.toLocaleString()}`
+      : '';
+    sub.textContent = `${tierText}${goldPeriodLabel(snapshot)}${updatedText}`;
+    wrap.appendChild(sub);
+
+    if (verdict) {
+      verdict.checks.forEach((c) => {
+        const row = document.createElement('div');
+        row.className = 'vine-gold-row';
+        const mark = document.createElement('span');
+        mark.className = 'vine-gold-mark ' + (c.ok === null ? 'unknown' : c.ok ? 'ok' : 'risk');
+        mark.textContent = c.ok === null ? '?' : c.ok ? '✓' : '✗';
+        const label = document.createElement('span');
+        label.className = 'vine-gold-row-label';
+        label.textContent = c.label;
+        const detail = document.createElement('span');
+        detail.className = 'vine-gold-row-detail';
+        detail.textContent = c.detail;
+        row.appendChild(mark);
+        row.appendChild(label);
+        row.appendChild(detail);
+        wrap.appendChild(row);
+      });
+    }
+
+    const extra = document.createElement('div');
+    extra.className = 'vine-gold-note';
+    const parts = [];
+    if (typeof snapshot.totalReviews === 'number') parts.push(`Total reviews ${snapshot.totalReviews}`);
+    if (typeof snapshot.mediaPct === 'number') parts.push(`Reviews with media ${snapshot.mediaPct}% (media helps shoppers decide)`);
+    if (snapshot.voiceSince) parts.push(`Vine Voice since ${snapshot.voiceSince}`);
+    extra.textContent = parts.join(' · ');
+    if (parts.length) wrap.appendChild(extra);
+
+    const actions = document.createElement('div');
+    actions.className = 'vine-gold-actions';
+    const refreshBtn = document.createElement('button');
+    refreshBtn.type = 'button';
+    refreshBtn.className = 'vine-btn-secondary vine-gold-refresh';
+    refreshBtn.textContent = '↻ Refresh Gold status';
+    refreshBtn.addEventListener('click', async () => {
+      refreshBtn.disabled = true;
+      refreshBtn.textContent = 'Refreshing…';
+      const snap = await refreshGoldStatus({ force: true });
+      renderGoldStatsSection(host, snap || loadGoldSnapshot());
+    });
+    actions.appendChild(refreshBtn);
+    const accountLink = document.createElement('a');
+    accountLink.href = `${amazonBaseUrl()}/vine/account`;
+    accountLink.target = '_blank';
+    accountLink.rel = 'noopener';
+    accountLink.className = 'vine-gold-link';
+    accountLink.textContent = 'Open Account page ↗';
+    actions.appendChild(accountLink);
+    wrap.appendChild(actions);
+
+    host.appendChild(wrap);
+  }
+
+  function renderGoldPill(snapshot) {
+    try {
+      const el = document.getElementById('vine-gold-pill');
+      if (!el) return;
+      if (!snapshot) {
+        el.textContent = 'Gold: —';
+        el.className = 'vine-gold-pill-link unknown';
+        return;
+      }
+      const verdict = goldStatusVerdict(snapshot);
+      el.className = 'vine-gold-pill-link ' + (verdict && verdict.onTrack ? 'ok' : verdict && verdict.atRisk ? 'risk' : 'unknown');
+      const tierBit = snapshot.tier ? `Gold (${snapshot.tier})` : 'Gold';
+      const rateBit = typeof snapshot.reviewRate === 'number' ? ` · ${snapshot.reviewRate}%` : '';
+      const daysBit = typeof snapshot.daysRemaining === 'number' ? ` · ${snapshot.daysRemaining}d left` : '';
+      const statusBit = verdict && verdict.onTrack ? '✓ on track' : verdict && verdict.atRisk ? '⚠ at risk' : '';
+      el.textContent = `${tierBit}${rateBit}${daysBit}${statusBit ? ' · ' + statusBit : ''}`;
+      el.title = verdict
+        ? 'Vine Tools → Stats for the full Gold breakdown'
+        : 'Gold status — open Vine Tools → Stats';
+    } catch (e) {
+      // Pill is decorative; never let it break page features.
+    }
+  }
+
+  function createGoldPill() {
+    try {
+      if (document.getElementById('vine-gold-pill')) return;
+      const headerContainer = (() => {
+        const selectors = ['.vvp-header-links-container', '#vvp-header-links', '.vvp-header'];
+        for (const sel of selectors) {
+          const el = document.querySelector(sel);
+          if (el) return el;
+        }
+        return null;
+      })();
+      if (!headerContainer) return;
+      const li = document.createElement('li');
+      li.className = 'vvp-header-link';
+      const a = document.createElement('a');
+      a.id = 'vine-gold-pill';
+      a.href = 'javascript:void(0)';
+      a.setAttribute('role', 'button');
+      a.className = 'vine-gold-pill-link unknown';
+      a.textContent = 'Gold: —';
+      a.addEventListener('click', (e) => {
+        e.preventDefault();
+        try { openSettingsModal && openSettingsModal(); } catch (err) { /* noop */ }
+        setTimeout(() => {
+          try {
+            const tab = document.querySelector('#tab-stats');
+            if (tab) tab.click();
+          } catch (err) { /* noop */ }
+        }, 60);
+      });
+      li.appendChild(a);
+      headerContainer.appendChild(li);
+      renderGoldPill(loadGoldSnapshot());
+    } catch (e) {
+      console.warn('[Vine] Gold pill skipped:', e);
+    }
+  }
+
+  // ---- Gold tier tracker (My Vine status on the Account page) ----
+  // Gold needs, per evaluation period: 80+ items ordered, a 90% review-to-order
+  // ratio, and an Excellent insightfulness score. The Account page shows the
+  // period and those metrics; the Orders page carries the per-item dates the
+  // Account page lacks, so the "ordered this period" count is derived from
+  // /vine/orders timestamps. Snapshots persist locally so the header pill and
+  // the Stats tab can show last-known status on any Vine page.
+  const GOLD_TARGETS = {
+    minOrders: 80,
+    minReviewRate: 90,
+    requiredInsightfulness: 'Excellent'
+  };
+  const INSIGHTFULNESS_ORDER = ['Needs Improvement', 'Fair', 'Good', 'Excellent'];
+  const GOLD_STATUS_TTL_MS = 6 * 60 * 60 * 1000; // refresh at most every 6h per device
+
+  function parseAccountDate(text) {
+    // "Dec 19, 2026", "Jun 18, 2027", "June 19, 2026 — ..." etc.
+    const months = {
+      jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5,
+      jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11
+    };
+    const m = String(text || '').match(
+      /\b(January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})\b/i
+    );
+    if (!m) return null;
+    const month = months[m[1].slice(0, 3).toLowerCase()];
+    const day = parseInt(m[2], 10);
+    const year = parseInt(m[3], 10);
+    if (month === undefined || !day || !year) return null;
+    const d = new Date(year, month, day);
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
+
+  function parseAccountPeriod(text) {
+    // "Dec 19, 2026 to Jun 18, 2027" or "Dec 19, 2026 - Jun 18, 2027"
+    const dateRe = '(?:January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\\.?\\s+\\d{1,2}(?:st|nd|rd|th)?,?\\s+\\d{4}';
+    const m = String(text || '').match(new RegExp(`(${dateRe})[^0-9A-Za-z]{0,12}(${dateRe})`, 'i'));
+    if (!m) return null;
+    const start = parseAccountDate(m[1]);
+    const end = parseAccountDate(m[2]);
+    if (!start || !end || end <= start) return null;
+    // Amazon shows the end date inclusively; store an exclusive bound.
+    const endExclusive = new Date(end);
+    endExclusive.setDate(endExclusive.getDate() + 1);
+    return { start, end, endExclusive };
+  }
+
+  function extractGoldAccountFromDoc(doc) {
+    const text = doc && doc.body ? (doc.body.innerText || doc.body.textContent || '') : '';
+    const flat = text.replace(/\s+/g, ' ');
+
+    const period = parseAccountPeriod(flat);
+    const daysMatch = flat.match(/\(\s*(\d+)\s+days?\s+remaining\s*\)/i);
+
+    let tier = null;
+    const tierMatch = flat.match(/My Vine status\s+(Gold|Silver)\b/i);
+    if (tierMatch) tier = tierMatch[1][0].toUpperCase() + tierMatch[1].slice(1).toLowerCase();
+
+    const totalMatch = flat.match(/Total Reviews\s+(\d[\d,]*)/i);
+    const rateMatch = flat.match(/Review-to-order ratio\s+(\d+(?:\.\d+)?)\s*%/i);
+    const insightMatch = flat.match(/Review insightfulness score\s+(Needs Improvement|Excellent|Good|Fair)\b/i);
+    const mediaMatch = flat.match(/Reviews with media\s+(\d+(?:\.\d+)?)\s*%/i);
+    const sinceMatch = flat.match(/Vine Voice since[:\s]*([A-Za-z]+\.?\s+\d{1,2},?\s+\d{4})/i);
+
+    if (!period && !tier && !totalMatch && !rateMatch) return null;
+
+    return {
+      tier,
+      periodStart: period ? period.start.toISOString() : null,
+      periodEnd: period ? period.end.toISOString() : null,
+      daysRemaining: daysMatch ? parseInt(daysMatch[1], 10) : null,
+      totalReviews: totalMatch ? parseInt(totalMatch[1].replace(/,/g, ''), 10) : null,
+      reviewRate: rateMatch ? parseFloat(rateMatch[1]) : null,
+      insightfulness: insightMatch ? insightMatch[1] : null,
+      mediaPct: mediaMatch ? parseFloat(mediaMatch[1]) : null,
+      voiceSince: sinceMatch ? sinceMatch[1].trim() : null
+    };
+  }
+
+  function extractOrderTimestampsFromDoc(doc) {
+    const stamps = [];
+    if (!doc || !doc.querySelectorAll) return stamps;
+    doc.querySelectorAll('[data-order-timestamp]').forEach(el => {
+      const raw = el.getAttribute('data-order-timestamp');
+      const n = raw ? parseInt(raw, 10) : NaN;
+      if (Number.isFinite(n) && n > 0) stamps.push(n);
+    });
+    if (stamps.length) return stamps;
+    // Fallback: visible "M/D/YYYY" or "Mon D, YYYY" dates inside order rows.
+    const rows = doc.querySelectorAll(
+      'tr.vvp-orders-table--row, .vvp-orders-list-item, .vvp-orders-tab-content .vvp-item-tile, [data-testid="order-row"]'
+    );
+    rows.forEach(row => {
+      const t = row.innerText || row.textContent || '';
+      const slash = t.match(/\b(\d{1,2})\/(\d{1,2})\/(\d{4})\b/);
+      if (slash) {
+        const d = new Date(+slash[3], +slash[1] - 1, +slash[2]);
+        if (!Number.isNaN(d.getTime())) stamps.push(d.getTime());
+        return;
+      }
+      const named = t.match(/\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+(\d{1,2}),?\s+(\d{4})\b/i);
+      if (named) {
+        const d = parseAccountDate(named[0]);
+        if (d) stamps.push(d.getTime());
+      }
+    });
+    return stamps;
+  }
+
+  function countOrdersInPeriod(timestamps, periodStartIso, periodEndExclusiveIso) {
+    if (!periodStartIso) return null;
+    const start = new Date(periodStartIso).getTime();
+    if (Number.isNaN(start)) return null;
+    const end = periodEndExclusiveIso ? new Date(periodEndExclusiveIso).getTime() : Infinity;
+    let n = 0;
+    (timestamps || []).forEach(ts => { if (ts >= start && ts < end) n++; });
+    return n;
+  }
+
+  function goldStatusVerdict(snapshot) {
+    if (!snapshot) return null;
+    const checks = [];
+    const ordersKnown = typeof snapshot.ordersThisPeriod === 'number';
+    checks.push({
+      key: 'orders',
+      label: `Ordered ${GOLD_TARGETS.minOrders}+`,
+      ok: ordersKnown ? snapshot.ordersThisPeriod >= GOLD_TARGETS.minOrders : null,
+      detail: ordersKnown
+        ? `${snapshot.ordersThisPeriod} ordered this period`
+        : 'order count unknown — open Vine Orders'
+    });
+    checks.push({
+      key: 'rate',
+      label: `Review rate ${GOLD_TARGETS.minReviewRate}%+`,
+      ok: typeof snapshot.reviewRate === 'number' ? snapshot.reviewRate >= GOLD_TARGETS.minReviewRate : null,
+      detail: typeof snapshot.reviewRate === 'number'
+        ? `${snapshot.reviewRate}% reviewed`
+        : 'review rate unknown'
+    });
+    const idx = INSIGHTFULNESS_ORDER.indexOf(snapshot.insightfulness || '');
+    const reqIdx = INSIGHTFULNESS_ORDER.indexOf(GOLD_TARGETS.requiredInsightfulness);
+    checks.push({
+      key: 'insight',
+      label: `Insightfulness ${GOLD_TARGETS.requiredInsightfulness}`,
+      ok: idx >= 0 ? idx >= reqIdx : null,
+      detail: snapshot.insightfulness || 'insightfulness unknown'
+    });
+    const known = checks.filter(c => c.ok !== null);
+    const onTrack = known.length === checks.length && known.every(c => c.ok);
+    const atRisk = known.some(c => !c.ok);
+    return { checks, onTrack, atRisk, complete: known.length === checks.length };
+  }
+
+  function loadGoldSnapshot() {
+    const snap = getStorage(CONFIG.GOLD_STATUS_KEY, null);
+    if (!snap || typeof snap !== 'object') return null;
+    return snap;
+  }
+
+  function saveGoldSnapshot(patch) {
+    try {
+      const prev = loadGoldSnapshot() || {};
+      const merged = { ...prev, ...patch, updatedAt: new Date().toISOString() };
+      setStorage(CONFIG.GOLD_STATUS_KEY, merged);
+      setStorage(CONFIG.GOLD_STATUS_UPDATED_KEY, Date.now());
+      renderGoldPill(merged);
+      return merged;
+    } catch (e) {
+      console.warn('[Vine] Could not save Gold status snapshot:', e);
+      return loadGoldSnapshot();
+    }
+  }
+
+  function amazonBaseUrl() {
+    return window.location.origin && window.location.origin.includes('amazon.')
+      ? window.location.origin
+      : 'https://www.amazon.com';
+  }
+
+  async function fetchTextWithThrottle(url) {
+    if (isThrottled()) throw new Error('Amazon throttling — try again shortly');
+    let response;
+    try {
+      response = await gmFetch({ method: 'GET', url, timeout: 30000 });
+    } catch (e) {
+      if (e && (e.status === 429 || e.status === 503)) {
+        tripThrottle(parseRetryAfterMs(e.responseHeaders || ''), `HTTP ${e.status}`);
+      }
+      throw e;
+    }
+    const html = response.responseText || '';
+    if (looksLikeRobotCheck(html)) {
+      tripThrottle(null, 'robot check');
+      throw new Error('Amazon robot check — open the Account page in this browser');
+    }
+    noteFetchSuccess();
+    return html;
+  }
+
+  function parseHtmlDoc(html) {
+    return new DOMParser().parseFromString(html, 'text/html');
+  }
+
+  async function fetchGoldAccountSnapshot() {
+    const html = await fetchTextWithThrottle(`${amazonBaseUrl()}/vine/account`);
+    const parsed = extractGoldAccountFromDoc(parseHtmlDoc(html));
+    if (!parsed) throw new Error('Gold metrics not found on the Account page (layout may have changed)');
+    const patch = { ...parsed };
+    if (patch.periodStart) {
+      const endExclusive = new Date(patch.periodEnd);
+      endExclusive.setDate(endExclusive.getDate() + 1);
+      patch.periodEndExclusive = endExclusive.toISOString();
+    }
+    return patch;
+  }
+
+  async function fetchOrdersThisPeriod(periodStartIso, periodEndExclusiveIso) {
+    const base = `${amazonBaseUrl()}/vine/orders`;
+    let all = [];
+    let pageNum = 1;
+    const maxPages = 10;
+    while (pageNum <= maxPages) {
+      const url = pageNum === 1 ? base : `${base}?page=${pageNum}`;
+      const html = await fetchTextWithThrottle(url);
+      const doc = parseHtmlDoc(html);
+      const stamps = extractOrderTimestampsFromDoc(doc);
+      if (!stamps.length) break;
+      all = all.concat(stamps);
+      const hrefs = Array.from(doc.querySelectorAll('ul.a-pagination a[href*="page="]'))
+        .map(a => a.getAttribute('href') || '');
+      let maxPage = 1;
+      hrefs.forEach(href => {
+        const m = href.match(/[?&]page=(\d+)/);
+        if (m) maxPage = Math.max(maxPage, parseInt(m[1], 10));
+      });
+      if (pageNum >= maxPage) break;
+      pageNum++;
+    }
+    if (!all.length) return null;
+    return countOrdersInPeriod(all, periodStartIso, periodEndExclusiveIso);
+  }
+
+  async function refreshGoldStatus({ force = false } = {}) {
+    if (goldRefreshInFlight) return goldRefreshInFlight;
+    goldRefreshInFlight = (async () => {
+      try {
+        const last = getStorage(CONFIG.GOLD_STATUS_UPDATED_KEY, 0) || 0;
+        if (!force && Date.now() - last < GOLD_STATUS_TTL_MS) {
+          return loadGoldSnapshot();
+        }
+        const account = await fetchGoldAccountSnapshot();
+        saveGoldSnapshot(account);
+        let merged = loadGoldSnapshot();
+        if (account.periodStart) {
+          const count = await fetchOrdersThisPeriod(account.periodStart, account.periodEndExclusive);
+          if (typeof count === 'number') {
+            saveGoldSnapshot({ ordersThisPeriod: count, ordersScannedAt: new Date().toISOString() });
+            merged = loadGoldSnapshot();
+          }
+        }
+        return merged;
+      } catch (e) {
+        console.warn('[Vine] Gold status refresh failed:', e);
+        return loadGoldSnapshot();
+      } finally {
+        goldRefreshInFlight = null;
+      }
+    })();
+    return goldRefreshInFlight;
+  }
+  let goldRefreshInFlight = null;
+
   function renderStatsTab(container) {
     if (!container) return;
     flushCacheUpdates(); // include debounced writes
@@ -4673,6 +5121,16 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
       });
 
       container.replaceChildren();
+
+      // Gold tracker renders synchronously from the last saved snapshot;
+      // the refresh below updates it once fresh Account/Orders data lands.
+      const goldHost = document.createElement('div');
+      goldHost.id = 'vine-gold-stats-host';
+      container.appendChild(goldHost);
+      renderGoldStatsSection(goldHost, loadGoldSnapshot());
+      refreshGoldStatus().then((snap) => {
+        if (snap && goldHost.isConnected) renderGoldStatsSection(goldHost, snap);
+      });
 
       const addHeading = (text) => {
         const h = document.createElement('div');
@@ -6388,6 +6846,54 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
     }
 
     /* AI Review Generator panel — matches Amazon's card aesthetic. */
+    /* Gold tier tracker (Stats tab + header pill). */
+    .vine-gold-wrap {
+      border: 1px solid var(--vine-border);
+      border-radius: 8px;
+      padding: 12px 14px;
+      margin-bottom: 16px;
+      background: var(--vine-surface);
+    }
+    .vine-gold-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .vine-gold-title { font-weight: 700; color: var(--vine-fg); font-size: 15px; }
+    .vine-gold-pill {
+      font-size: 12px; font-weight: 700; padding: 3px 10px; border-radius: 999px;
+      border: 1px solid var(--vine-border); color: var(--vine-fg-muted); background: var(--vine-bg);
+    }
+    .vine-gold-pill.ok { color: var(--vine-success-fg); background: var(--vine-success-bg); border-color: var(--vine-success-fg); }
+    .vine-gold-pill.risk { color: var(--vine-danger); background: var(--vine-danger-bg); border-color: var(--vine-danger); }
+    .vine-gold-sub { font-size: 12px; color: var(--vine-fg-muted); margin: 6px 0 10px; }
+    .vine-gold-row {
+      display: flex; align-items: center; gap: 8px; padding: 5px 0;
+      font-size: 13px; border-top: 1px solid var(--vine-border);
+    }
+    .vine-gold-mark {
+      width: 20px; height: 20px; border-radius: 50%; flex: none;
+      display: grid; place-items: center; font-size: 12px; font-weight: 700;
+      background: var(--vine-secondary); color: var(--vine-fg-muted);
+    }
+    .vine-gold-mark.ok { background: var(--vine-success-bg); color: var(--vine-success-fg); }
+    .vine-gold-mark.risk { background: var(--vine-danger-bg); color: var(--vine-danger); }
+    .vine-gold-row-label { font-weight: 600; color: var(--vine-fg); }
+    .vine-gold-row-detail { margin-left: auto; color: var(--vine-fg-muted); font-size: 12px; text-align: right; }
+    .vine-gold-note { font-size: 12px; color: var(--vine-fg-muted); margin-top: 8px; }
+    .vine-gold-actions { display: flex; align-items: center; gap: 12px; margin-top: 12px; flex-wrap: wrap; }
+    .vine-gold-link { color: var(--vine-link); font-size: 13px; font-weight: 600; text-decoration: none; }
+    .vine-gold-link:hover { color: var(--vine-link-hover); text-decoration: underline; }
+    .vine-gold-pill-link {
+      font-weight: 700; cursor: pointer; white-space: nowrap;
+      padding: 2px 8px; border-radius: 999px; border: 1px solid var(--vine-border);
+    }
+    .vine-gold-pill-link.ok { color: var(--vine-success-fg); border-color: var(--vine-success-fg); background: var(--vine-success-bg); }
+    .vine-gold-pill-link.risk { color: var(--vine-danger); border-color: var(--vine-danger); background: var(--vine-danger-bg); }
+    .vine-gold-pill-link.unknown { color: var(--vine-fg-muted); }
+
     .vine-review-panel {
       margin: 20px 0;
       padding: 16px;
@@ -6728,6 +7234,36 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
       // old observePageChanges location. Infinite scroll drives its own
       // processing directly (loadNextPageInline calls processVineItems).
       createSettingsUI();
+      createGoldPill();
+      // Gold snapshot: parse locally when already on Account; otherwise a
+      // throttled background refresh (6h TTL). Never blocks the grid.
+      try {
+        if (window.location.pathname.includes('/vine/account')) {
+          const parsed = extractGoldAccountFromDoc(document);
+          if (parsed) {
+            const patch = { ...parsed };
+            if (patch.periodStart) {
+              const endExclusive = new Date(patch.periodEnd);
+              endExclusive.setDate(endExclusive.getDate() + 1);
+              patch.periodEndExclusive = endExclusive.toISOString();
+            }
+            saveGoldSnapshot(patch);
+            if (patch.periodStart) {
+              fetchOrdersThisPeriod(patch.periodStart, patch.periodEndExclusive)
+                .then((count) => {
+                  if (typeof count === 'number') {
+                    saveGoldSnapshot({ ordersThisPeriod: count, ordersScannedAt: new Date().toISOString() });
+                  }
+                })
+                .catch(() => { /* pill keeps last-known values */ });
+            }
+          }
+        } else {
+          setTimeout(() => { refreshGoldStatus().catch(() => { }); }, 4000);
+        }
+      } catch (e) {
+        console.warn('[Vine] Gold snapshot skipped:', e);
+      }
       if (window.location.href.startsWith('https://www.amazon.com/vine/vine-items')) {
         createColorFilterUI();
         setupInfiniteScroll();

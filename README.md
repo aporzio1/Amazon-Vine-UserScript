@@ -63,6 +63,11 @@ This is a userscript version of the Amazon Vine Price Display extension. It work
 - **Keyword Lists**: Highlight items matching your interest keywords; hide items matching block keywords (cloud-synced)
 - **Sort by Price**: Reorder the items grid low-to-high or high-to-low from the filter bar
 - **Infinite Scroll**: Optionally load the next page inline as you near the bottom; shows a "Load more results" button after several pages load without a scroll
+- **Gold Status Tracker**: Vine Tools → Stats leads with your tier progress — orders this
+  period vs the 80-item Gold minimum, review-to-order ratio vs 90%, insightfulness vs
+  Excellent, evaluation-period dates with days remaining, total reviews, and media-review %,
+  with an On track / At risk verdict. A header pill mirrors the verdict on every Vine page.
+  Snapshots refresh from /vine/account + /vine/orders at most every 6 hours.
 - **Stats Dashboard**: Cache size/age, items seen, and a price histogram in Vine Tools
 - **Price-Check Links**: Keepa / CamelCamelCamel / Google links on every price badge
 - **Auto-updates**: Automatically processes new items as you scroll

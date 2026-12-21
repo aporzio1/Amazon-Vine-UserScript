@@ -1,5 +1,11 @@
 # Amazon Vine Price Display - Change Log
 
+## Version 1.53.17 - Gold Status Tracker
+
+- **Feature**: Vine Tools → Stats now leads with a Gold status panel: orders this period (vs 80), review-to-order ratio (vs 90%), insightfulness (vs Excellent), evaluation-period dates with days remaining, total reviews, media-review %, and a clear On track / At risk verdict.
+- **Feature**: A compact Gold pill in the Vine header links to that panel; values persist across pages and refresh from /vine/account + /vine/orders at most every 6 hours (manual refresh button in Stats).
+- **Robustness**: Gold fetches honor the shared Amazon throttle/robot-check handling and never block item rendering; a stale snapshot is shown if Amazon is unreachable.
+
 ## Version 1.53.16 - Auto-Advance And Infinite Scroll Reliability
 
 - **Fix**: Auto-advance no longer stalls on pages that contain an item hidden by a color or keyword filter. A hidden item that was already cached before the current load now counts as safe to skip; items first observed on the current load still hold the page.
