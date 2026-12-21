@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Amazon Vine Price Display
 // @namespace    http://tampermonkey.net/
-// @version      1.53.15
+// @version      1.53.16
 // @description  Displays product prices on Amazon Vine items with color-coded indicators and caching
 // @author       Andrew Porzio
 // @updateURL    https://raw.githubusercontent.com/aporzio1/Amazon-Vine-UserScript/main/amazon-vine-price-display.user.js
@@ -76,6 +76,10 @@
     CACHE_FLUSH_MAX_WAIT: 15000, // ...but never delay a pending write past 15s
     REQUEST_TIMEOUT: 60000, // default cap for gmFetch requests (AI generation can be slow)
     SYNC_REQUEST_TIMEOUT: 120000, // generous: a full cache transfer can be large; the grid has its own shorter deadline
+    AUTO_ADVANCE_MAX_STREAK: 25, // consecutive auto-advanced pages before pausing for the user
+    AUTO_ADVANCE_DWELL_MIN_MS: 400, // random dwell before clicking Next so page loads are not machine-paced
+    AUTO_ADVANCE_DWELL_MAX_MS: 1200,
+    AUTO_ADVANCE_STREAK_TTL: 2 * 60 * 1000, // a streak older than this is a new browsing run
     INITIAL_SYNC_MAX_WAIT: 5000, // render the grid from the local cache if the startup sync takes longer
     MAX_CACHE_SIZE: 50000,
     MAX_RETRIES: 3,
@@ -1222,7 +1226,7 @@
         asin: null, isParent: false,
         price: null, priceMax: null, isEtv: false, approx: false,
         isCached: false, noPrice: false,
-        seen: false, seenPersisted: false, wasSeenBeforeLoad: false,
+        seen: false, seenPersisted: false, wasSeenBeforeLoad: false, knownBeforeLoad: false,
         hidden: false, color: null,
         preRelease: null, title: null, kwState: null, kwRev: -1,
         processed: false, overlay: null, badge: null, highlightBox: null
@@ -1348,13 +1352,27 @@
       document.head.appendChild(hideStyleEl);
     }
     const selectors = [];
+    // One pass per grid instead of an indexOf scan per hidden tile, which went
+    // quadratic as infinite scroll grew the page.
+    const positionsByParent = new Map();
+    const childPosition = (parent, item) => {
+      let positions = positionsByParent.get(parent);
+      if (!positions) {
+        positions = new Map();
+        const children = parent.children;
+        for (let i = 0; i < children.length; i++) positions.set(children[i], i + 1);
+        positionsByParent.set(parent, positions);
+      }
+      return positions.get(item);
+    };
     tileRegistry.forEach((item) => {
       const s = tileStates.get(item);
       if (!s || !s.hidden || !item.isConnected) return;
       const parent = item.parentElement;
       // Known grids only — never fall back to touching the tile itself.
       if (!parent || !parent.matches('.vvp-items-grid, #vvp-items-grid')) return;
-      const idx = Array.prototype.indexOf.call(parent.children, item) + 1;
+      const idx = childPosition(parent, item);
+      if (!idx) return;
       selectors.push(`:is(.vvp-items-grid, #vvp-items-grid) > :nth-child(${idx})`);
     });
     hideStyleEl.textContent = selectors.length
@@ -1629,6 +1647,7 @@
 
         itemData.forEach(({ item, asin, url, isParent }) => {
           const cached = cachedResults[asin];
+          tileState(item).knownBeforeLoad = !!cached;
           // Entries cached before parent detection existed hold the parent
           // page's default-child price (the wrong product) — refetch them.
           const staleParentEntry = isParent && cached && !cached.isParent;
@@ -1818,6 +1837,51 @@
     });
   }
 
+  // A hidden tile is safe to auto-advance past when the user has already had
+  // the chance to see it: either it was seen before this load, or it was
+  // already cached before this load and is hidden by a color or keyword
+  // filter. Filtered tiles are deliberately never marked seen, so requiring
+  // "seen" alone made any page holding one block auto-advance forever.
+  function isTileAdvanceSafe(s) {
+    return !!(s && s.hidden === true && (s.wasSeenBeforeLoad === true || s.knownBeforeLoad === true));
+  }
+
+  // Consecutive auto-advances are counted per tab so a long run of all-seen
+  // pages pauses instead of paging through the whole catalog unattended.
+  const AUTO_ADVANCE_STREAK_KEY = 'vine_auto_advance_streak';
+  let autoAdvanceNavigating = false;
+  let autoAdvancePaused = false;
+
+  function readAutoAdvanceStreak() {
+    try {
+      const stored = JSON.parse(sessionStorage.getItem(AUTO_ADVANCE_STREAK_KEY) || 'null');
+      if (!stored || typeof stored.count !== 'number' || typeof stored.at !== 'number') return 0;
+      return Date.now() - stored.at <= CONFIG.AUTO_ADVANCE_STREAK_TTL ? stored.count : 0;
+    } catch (e) {
+      return 0;
+    }
+  }
+
+  function writeAutoAdvanceStreak(count) {
+    try {
+      if (count > 0) {
+        sessionStorage.setItem(AUTO_ADVANCE_STREAK_KEY, JSON.stringify({ count, at: Date.now() }));
+      } else {
+        sessionStorage.removeItem(AUTO_ADVANCE_STREAK_KEY);
+      }
+    } catch (e) { /* storage unavailable — pacing still applies per page */ }
+  }
+
+  function showAutoAdvancePausedNotice(pages) {
+    if (document.getElementById('vine-auto-advance-notice')) return;
+    const el = document.createElement('div');
+    el.id = 'vine-auto-advance-notice';
+    el.setAttribute('role', 'status');
+    el.style.cssText = 'position:fixed;bottom:16px;left:16px;z-index:99999;background:#232f3e;color:#fff;padding:8px 12px;border-radius:6px;font-size:13px;box-shadow:0 2px 8px rgba(0,0,0,.3);';
+    el.textContent = `Auto-advance paused after ${pages} pages — press → or click Next to continue`;
+    (document.body || document.documentElement).appendChild(el);
+  }
+
   // Check if all items are hidden and auto-advance to next page (Debounced)
   function checkAndAutoAdvance() {
     if (autoAdvanceCheckTimeout) {
@@ -1831,8 +1895,9 @@
         return;
       }
       if (!autoAdvance) return;
-      // Infinite scroll subsumes auto-advance: with everything hidden the
-      // sentinel stays in view and the next page loads inline anyway.
+      if (autoAdvanceNavigating || autoAdvancePaused) return;
+      // Infinite scroll subsumes auto-advance: it keeps loading pages inline
+      // while everything is hidden (see continueInfiniteScrollIfNeeded).
       if (getInfiniteScroll()) return;
 
       const allItems = findVineItems();
@@ -1841,19 +1906,43 @@
       // Do not advance while fresh prices or cloud confirmations are pending.
       if (activeFetches.size > 0 || pendingCacheConfirmations.size > 0) return;
 
-      const allHidden = allItems.every(item => {
-        const s = tileStates.get(item);
-        return s && s.hidden === true && s.wasSeenBeforeLoad === true;
-      });
-      if (!allHidden) return;
+      const allHidden = allItems.every(item => isTileAdvanceSafe(tileStates.get(item)));
+      if (!allHidden) {
+        // This page has something to look at, so the unattended run is over.
+        writeAutoAdvanceStreak(0);
+        return;
+      }
+
+      // Never navigate away from under an open Vine Tools dialog.
+      if (settingsModal) return;
 
       const nextButton = findPageLink(CONFIG.NEXT_PAGE_SELECTORS);
-      if (nextButton && !nextButton.parentElement.classList.contains('a-disabled')) {
+      if (!nextButton || nextButton.parentElement.classList.contains('a-disabled')) {
+        console.log('All items hidden but no next page available');
+        return;
+      }
+
+      const streak = readAutoAdvanceStreak();
+      if (streak >= CONFIG.AUTO_ADVANCE_MAX_STREAK) {
+        autoAdvancePaused = true;
+        writeAutoAdvanceStreak(0);
+        showAutoAdvancePausedNotice(streak);
+        console.log(`[Vine] Auto-advance paused after ${streak} consecutive pages`);
+        return;
+      }
+
+      autoAdvanceNavigating = true;
+      const dwell = CONFIG.AUTO_ADVANCE_DWELL_MIN_MS
+        + Math.random() * (CONFIG.AUTO_ADVANCE_DWELL_MAX_MS - CONFIG.AUTO_ADVANCE_DWELL_MIN_MS);
+      setTimeout(() => {
+        if (settingsModal || !nextButton.isConnected) {
+          autoAdvanceNavigating = false;
+          return;
+        }
+        writeAutoAdvanceStreak(streak + 1);
         console.log('All items hidden, auto-advancing to next page...');
         nextButton.click();
-      } else {
-        console.log('All items hidden but no next page available');
-      }
+      }, dwell);
     }, 1000);
   }
 
@@ -1937,6 +2026,9 @@
   let loadsSinceScroll = 0;
   const INFINITE_LOAD_COOLDOWN = 1000;
   const INFINITE_MAX_CHAIN = 5; // pages loaded without a user scroll (filters can hide everything)
+  const INFINITE_ROOT_MARGIN_PX = 800;
+  let infiniteGrid = null;
+  let infiniteContinueTimer = null;
   const onInfiniteUserScroll = () => { loadsSinceScroll = 0; };
 
   function getInfiniteScroll() {
@@ -1968,17 +2060,70 @@
     infiniteSentinel = document.createElement('div');
     infiniteSentinel.id = 'vine-infinite-sentinel';
     grid.parentElement.insertBefore(infiniteSentinel, grid.nextSibling);
+    infiniteGrid = grid;
 
     window.addEventListener('scroll', onInfiniteUserScroll, { passive: true });
 
     infiniteScrollObserver = new IntersectionObserver((entries) => {
       if (entries.some(e => e.isIntersecting)) loadNextPageInline(grid);
-    }, { rootMargin: '800px' });
+    }, { rootMargin: `${INFINITE_ROOT_MARGIN_PX}px` });
     infiniteScrollObserver.observe(infiniteSentinel);
+  }
+
+  // The IntersectionObserver only fires when the sentinel's intersection
+  // CHANGES. When an appended page is entirely hidden (or a load fails, or a
+  // trigger lands inside the cooldown) the sentinel never leaves view, so the
+  // observer stays silent and scrolling would stall. This re-checks by hand.
+  function scheduleInfiniteContinue(delayMs) {
+    if (infiniteContinueTimer) clearTimeout(infiniteContinueTimer);
+    infiniteContinueTimer = setTimeout(() => {
+      infiniteContinueTimer = null;
+      continueInfiniteScrollIfNeeded();
+    }, Math.max(0, delayMs));
+  }
+
+  function continueInfiniteScrollIfNeeded() {
+    if (!infiniteScrollObserver || !infiniteSentinel || !infiniteGrid || !nextPageHref) return;
+    if (isLoadingNextPage) return; // its completion schedules the next check
+    if (isThrottled()) {
+      scheduleInfiniteContinue(throttledUntil - Date.now() + 100);
+      return;
+    }
+    const rect = infiniteSentinel.getBoundingClientRect();
+    if (rect.top > window.innerHeight + INFINITE_ROOT_MARGIN_PX) return; // the observer covers real scrolling
+    loadNextPageInline(infiniteGrid);
+  }
+
+  function clearInfiniteLoadMore() {
+    const button = document.getElementById('vine-infinite-load-more');
+    if (button) button.remove();
+  }
+
+  // At the no-scroll chain cap the sentinel used to go silent; offer a manual
+  // way forward instead.
+  function showInfiniteLoadMore() {
+    if (!infiniteSentinel || document.getElementById('vine-infinite-load-more')) return;
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.id = 'vine-infinite-load-more';
+    button.className = 'vine-btn-secondary';
+    button.textContent = 'Load more results';
+    button.addEventListener('click', () => {
+      loadsSinceScroll = 0;
+      lastInfiniteLoadAt = 0;
+      button.remove();
+      if (infiniteGrid) loadNextPageInline(infiniteGrid);
+    });
+    infiniteSentinel.appendChild(button);
   }
 
   function teardownInfiniteScroll(endMessage) {
     window.removeEventListener('scroll', onInfiniteUserScroll);
+    if (infiniteContinueTimer) {
+      clearTimeout(infiniteContinueTimer);
+      infiniteContinueTimer = null;
+    }
+    clearInfiniteLoadMore();
     if (infiniteScrollObserver) {
       infiniteScrollObserver.disconnect();
       infiniteScrollObserver = null;
@@ -1995,10 +2140,21 @@
   }
 
   async function loadNextPageInline(grid) {
-    if (isLoadingNextPage || !nextPageHref || isThrottled()) return;
+    if (isLoadingNextPage || !nextPageHref) return;
+    if (isThrottled()) {
+      scheduleInfiniteContinue(throttledUntil - Date.now() + 100);
+      return;
+    }
     const now = Date.now();
-    if (now - lastInfiniteLoadAt < INFINITE_LOAD_COOLDOWN) return;
-    if (loadsSinceScroll >= INFINITE_MAX_CHAIN) return; // wait for a real scroll
+    if (now - lastInfiniteLoadAt < INFINITE_LOAD_COOLDOWN) {
+      scheduleInfiniteContinue(INFINITE_LOAD_COOLDOWN - (now - lastInfiniteLoadAt) + 50);
+      return;
+    }
+    if (loadsSinceScroll >= INFINITE_MAX_CHAIN) {
+      showInfiniteLoadMore(); // or a real scroll, which resets the chain
+      return;
+    }
+    clearInfiniteLoadMore();
     isLoadingNextPage = true;
     lastInfiniteLoadAt = now;
     loadsSinceScroll++;
@@ -2006,12 +2162,27 @@
 
     try {
       const res = await gmFetch({ url: fetchedUrl });
+      // Robot-check interstitials arrive as HTTP 200 with no tiles and no
+      // pagination, which would otherwise read as the last page.
+      if (looksLikeRobotCheck(res.responseText)) {
+        const robotCheck = new Error('Amazon returned a robot check');
+        robotCheck.throttled = true;
+        throw robotCheck;
+      }
       const doc = new DOMParser().parseFromString(res.responseText, 'text/html');
+      const fetchedPagination = doc.querySelector('.a-pagination');
 
       let newTiles = [];
       for (const selector of CONFIG.VINE_ITEM_SELECTORS) {
         const found = doc.querySelectorAll(selector);
         if (found.length > 0) { newTiles = Array.from(found); break; }
+      }
+
+      // A sign-in or error page has no grid at all. Treat it as a failed load
+      // rather than consuming the page and announcing the end of results.
+      if (newTiles.length === 0 && !fetchedPagination
+        && !doc.querySelector('.vvp-items-grid, #vvp-items-grid')) {
+        throw new Error('Next page did not contain a Vine item grid');
       }
 
       // Vine reshuffles items between pages — skip tiles already on the page.
@@ -2048,7 +2219,6 @@
         && !fetchedNext.parentElement.classList.contains('a-disabled')
         && fetchedNext.getAttribute('href');
       const livePagination = document.querySelector('.a-pagination');
-      const fetchedPagination = doc.querySelector('.a-pagination');
       if (livePagination && fetchedPagination) {
         // keeps ArrowLeft/ArrowRight keyboard nav coherent
         livePagination.replaceWith(document.adoptNode(fetchedPagination));
@@ -2059,21 +2229,26 @@
 
       scheduleSortRefresh();
     } catch (err) {
-      if (err && err.status === 503) {
-        const retryAfterMs = parseRetryAfterMs(err.responseHeaders) || 30000;
-        console.warn(`[Vine] Infinite scroll got 503 — retrying in ${Math.round(retryAfterMs / 1000)}s`);
+      const status = err && err.status;
+      if (status === 429 || status === 503 || (err && err.throttled)) {
+        // Share the Amazon circuit breaker so price fetches back off too. Its
+        // cooldown grows with repeated strikes, and the completion check below
+        // retries once it lifts.
+        tripThrottle(
+          parseRetryAfterMs(err.responseHeaders),
+          err.throttled ? 'robot check (infinite scroll)' : `HTTP ${status} (infinite scroll)`
+        );
         // No page was consumed — don't let the failed attempt count against
-        // the no-scroll chain cap, or a 503 near the cap can never retry.
+        // the no-scroll chain cap.
         loadsSinceScroll = Math.max(0, loadsSinceScroll - 1);
-        setTimeout(() => {
-          // User may have disabled infinite scroll during the wait.
-          if (infiniteScrollObserver) loadNextPageInline(grid);
-        }, retryAfterMs);
       } else {
         console.error('[Vine] Infinite scroll load failed:', err);
       }
     } finally {
       isLoadingNextPage = false;
+      if (nextPageHref && infiniteScrollObserver) {
+        scheduleInfiniteContinue(INFINITE_LOAD_COOLDOWN + 50);
+      }
     }
   }
 

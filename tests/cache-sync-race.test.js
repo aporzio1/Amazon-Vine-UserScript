@@ -99,6 +99,12 @@ function loadUserscriptHarness({ initialRemote = {}, onRequest = null, extraStor
     },
     setInterval,
     setTimeout,
+    sessionStorage: {
+      values: new Map(),
+      getItem(key) { return this.values.has(key) ? this.values.get(key) : null; },
+      setItem(key, value) { this.values.set(key, String(value)); },
+      removeItem(key) { this.values.delete(key); }
+    },
     navigator: { userAgent: 'Node.js' },
     window: {
       addEventListener() { },
@@ -109,7 +115,7 @@ function loadUserscriptHarness({ initialRemote = {}, onRequest = null, extraStor
 
   const source = fs.readFileSync(SCRIPT_PATH, 'utf8').replace(
     /\n\}\)\(\);\s*$/,
-    '\n;globalThis.__vineTestHooks = { gmFetch, getCacheAsync, setCache, setCachedPrice, markItemSeen, flushCacheUpdates, syncCacheWithSupabase, hasSavedSearchAlertMonitor: typeof startSavedSearchMonitor === \'function\' };\n})();'
+    '\n;globalThis.__vineTestHooks = { gmFetch, isTileAdvanceSafe, readAutoAdvanceStreak, writeAutoAdvanceStreak, getCacheAsync, setCache, setCachedPrice, markItemSeen, flushCacheUpdates, syncCacheWithSupabase, hasSavedSearchAlertMonitor: typeof startSavedSearchMonitor === \'function\' };\n})();'
   );
   vm.runInNewContext(source, context, { filename: SCRIPT_PATH });
   return {
@@ -236,4 +242,37 @@ test('starts the cache revision probe while the document is still loading', asyn
   });
   await settle();
   assert.equal(idle.length, 0, 'no probe without a previously applied revision');
+});
+
+test('auto-advance treats previously cached filtered tiles as safe to skip', () => {
+  const { isTileAdvanceSafe } = loadUserscriptHarness().context.__vineTestHooks;
+  // Seen before this load and hidden by Hide Seen.
+  assert.equal(isTileAdvanceSafe({ hidden: true, wasSeenBeforeLoad: true, knownBeforeLoad: true }), true);
+  // Cached on an earlier load but never marked seen because a color or
+  // keyword filter hides it: must not block auto-advance forever.
+  assert.equal(isTileAdvanceSafe({ hidden: true, wasSeenBeforeLoad: false, knownBeforeLoad: true }), true);
+  // First observed on this load: the user has not had a chance to see it.
+  assert.equal(isTileAdvanceSafe({ hidden: true, wasSeenBeforeLoad: false, knownBeforeLoad: false }), false);
+  // Visible tiles and unprocessed tiles always hold the page.
+  assert.equal(isTileAdvanceSafe({ hidden: false, wasSeenBeforeLoad: true, knownBeforeLoad: true }), false);
+  assert.equal(isTileAdvanceSafe(undefined), false);
+});
+
+test('auto-advance streak persists per tab and expires when stale', () => {
+  const harness = loadUserscriptHarness();
+  const { readAutoAdvanceStreak, writeAutoAdvanceStreak } = harness.context.__vineTestHooks;
+  const store = harness.context.sessionStorage;
+
+  assert.equal(readAutoAdvanceStreak(), 0);
+  writeAutoAdvanceStreak(3);
+  assert.equal(readAutoAdvanceStreak(), 3);
+
+  store.setItem('vine_auto_advance_streak', JSON.stringify({ count: 9, at: Date.now() - 10 * 60 * 1000 }));
+  assert.equal(readAutoAdvanceStreak(), 0, 'a stale streak is a new browsing run');
+
+  store.setItem('vine_auto_advance_streak', 'not json');
+  assert.equal(readAutoAdvanceStreak(), 0);
+
+  writeAutoAdvanceStreak(0);
+  assert.equal(store.getItem('vine_auto_advance_streak'), null);
 });
