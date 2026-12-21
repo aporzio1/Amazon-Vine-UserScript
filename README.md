@@ -50,6 +50,7 @@ This is a userscript version of the Amazon Vine Price Display extension. It work
 - **Caching**: Caches prices for 7 days to avoid repeated fetches
 - **Unavailable Prices**: Remembers seen items even when Amazon exposes no reliable price, displays a "Price unavailable" badge, and retries the lookup after 12 hours
 - **Cache Indicator**: Shows 📦 icon for cached prices
+- **Pending Indicator**: Shows ⏳ on a fresh price until Cloud Sync confirms it (connected devices only)
 - **Saved Searches**: Save favorite search terms for quick 1-click access;
   on a saved search's last page, **→** (or the disabled Next control) opens the
   next saved search in list order

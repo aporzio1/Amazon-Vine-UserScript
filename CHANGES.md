@@ -1,5 +1,12 @@
 # Amazon Vine Price Display - Change Log
 
+## Version 1.53.14 - Show Prices Sooner On Connected Devices
+
+- **Performance**: Freshly fetched prices appear immediately on Cloud Sync devices with a ⏳ marker, which becomes 📦 once Supabase confirms the cache write. Seen-state promotion and auto-advance still wait for that confirmation.
+- **Performance**: The startup grid renders as soon as the cloud cache is downloaded and merged, without waiting for the upload half of the sync.
+- **Performance**: Startup always tries the small revision probe first; an unchanged cloud cache renders at once and any periodic full sync runs in the background.
+- **Fix**: Network requests now time out (30 seconds for Cloud Sync, 60 seconds otherwise) instead of waiting forever, and the startup grid falls back to the local cache after 5 seconds of waiting on Cloud Sync.
+
 ## Version 1.53.13 - Continue With The Next Saved Search
 
 - **Feature**: On the last page of a saved search, pressing → or clicking the disabled Next control opens the next saved search in saved-list order instead of dead-ending.

@@ -19,7 +19,7 @@ function clone(value) {
   return value === undefined ? undefined : structuredClone(value);
 }
 
-function loadUserscriptHarness() {
+function loadUserscriptHarness({ initialRemote = {}, onRequest = null } = {}) {
   const storage = new Map([
     ['vine_sync_session', {
       access_token: 'access-token',
@@ -27,7 +27,7 @@ function loadUserscriptHarness() {
       expires_at: Math.floor(Date.now() / 1000) + 3600
     }]
   ]);
-  let remoteCache = {};
+  let remoteCache = initialRemote;
   let firstGet;
   const firstGetStarted = new Promise(resolve => { firstGet = resolve; });
   let firstReplace;
@@ -59,6 +59,7 @@ function loadUserscriptHarness() {
     GM_info: { script: { version: 'test' } },
     GM_setValue: (key, value) => storage.set(key, clone(value)),
     GM_xmlhttpRequest: request => {
+      if (onRequest && onRequest(request)) return;
       if (request.url.includes('/rest/v1/vine_sync_documents?')) {
         events.push(`get-${getCount}`);
         if (getCount++ > 0) {
@@ -107,7 +108,7 @@ function loadUserscriptHarness() {
 
   const source = fs.readFileSync(SCRIPT_PATH, 'utf8').replace(
     /\n\}\)\(\);\s*$/,
-    '\n;globalThis.__vineTestHooks = { getCacheAsync, setCache, setCachedPrice, markItemSeen, flushCacheUpdates, syncCacheWithSupabase, hasSavedSearchAlertMonitor: typeof startSavedSearchMonitor === \'function\' };\n})();'
+    '\n;globalThis.__vineTestHooks = { gmFetch, getCacheAsync, setCache, setCachedPrice, markItemSeen, flushCacheUpdates, syncCacheWithSupabase, hasSavedSearchAlertMonitor: typeof startSavedSearchMonitor === \'function\' };\n})();'
   );
   vm.runInNewContext(source, context, { filename: SCRIPT_PATH });
   return {
@@ -162,4 +163,51 @@ test('seen state is persisted before price work and survives an interrupted requ
   // On a later visit the seen-only record is still recognized as seen and is
   // eligible for Hide Seen while the price can be fetched again.
   assert.equal(persisted[asin].isSeen === true, true);
+});
+
+test('gmFetch rejects instead of hanging when a request times out or aborts', async () => {
+  const requests = [];
+  const harness = loadUserscriptHarness({
+    onRequest: request => {
+      if (!request.url.startsWith('https://example.test/')) return false;
+      requests.push(request);
+      return true;
+    }
+  });
+  const { gmFetch } = harness.context.__vineTestHooks;
+
+  const timedOut = gmFetch({ url: 'https://example.test/slow' });
+  assert.equal(requests[0].timeout, 60000);
+  requests[0].ontimeout();
+  await assert.rejects(within(timedOut, 100, harness.events), /timed out after 60s/);
+
+  const aborted = gmFetch({ url: 'https://example.test/aborted', timeout: 5000 });
+  assert.equal(requests[1].timeout, 5000);
+  requests[1].onabort();
+  await assert.rejects(within(aborted, 100, harness.events), /request aborted/);
+});
+
+test('cache sync exposes the merged remote snapshot before the upload completes', async () => {
+  const REMOTE_ASIN = 'B000REMOTE1';
+  const harness = loadUserscriptHarness({
+    initialRemote: { [REMOTE_ASIN]: { price: 12, isSeen: true, timestamp: Date.now() } }
+  });
+  const hooks = harness.context.__vineTestHooks;
+  hooks.setCache({ [INITIAL_ASIN]: { price: 25, isSeen: true, timestamp: Date.now() } });
+
+  let mergedCalls = 0;
+  const sync = hooks.syncCacheWithSupabase({ onRemoteMerged: () => { mergedCalls++; } });
+  await within(harness.firstGetStarted, 100, harness.events);
+  harness.context.releaseFirstGet();
+  await within(harness.firstReplaceStarted, 100, harness.events);
+
+  // The upload is still pending, yet the remote entry is already usable locally.
+  assert.equal(mergedCalls, 1);
+  const beforeUpload = await hooks.getCacheAsync();
+  assert.equal(beforeUpload[REMOTE_ASIN].isSeen, true);
+  assert.equal(beforeUpload[INITIAL_ASIN].price, 25);
+
+  harness.context.releaseFirstReplace();
+  await within(sync, 100, harness.events);
+  assert.equal(harness.remoteCache[INITIAL_ASIN].price, 25);
 });
