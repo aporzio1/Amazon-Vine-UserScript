@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Amazon Vine Price Display
 // @namespace    http://tampermonkey.net/
-// @version      1.53.14
+// @version      1.53.15
 // @description  Displays product prices on Amazon Vine items with color-coded indicators and caching
 // @author       Andrew Porzio
 // @updateURL    https://raw.githubusercontent.com/aporzio1/Amazon-Vine-UserScript/main/amazon-vine-price-display.user.js
@@ -24,7 +24,7 @@
 // @connect      api.github.com
 // @connect      gist.githubusercontent.com
 // @inject-into  content
-// @run-at       document-idle
+// @run-at       document-start
 // ==/UserScript==
 
 (function () {
@@ -6324,6 +6324,31 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
     console.log('[Vine] Keyboard navigation ready');
   }
 
+  function isVinePageUrl() {
+    return window.location.href.includes('/vine/') ||
+      window.location.hostname.includes('vine.amazon.com');
+  }
+
+  // The script is injected at document-start so this small revision probe can
+  // overlap Amazon's own page load. Everything that touches the page still
+  // waits for DOMContentLoaded in init().
+  let earlyCacheRevisionProbe = null;
+
+  function startEarlyCacheRevisionProbe() {
+    try {
+      if (!isVinePageUrl()) return;
+      const hashParams = new URLSearchParams((window.location.hash || '').slice(1));
+      if (hashParams.get('vine_sync_auth') === '1') return;
+      if (!isSupabaseSyncConfigured() || !getStoredSyncSession()) return;
+      if (getStorage(CONFIG.CACHE_SYNC_REVISION_KEY, null) === null) return;
+      earlyCacheRevisionProbe = fetchCacheSyncRevision();
+      // init() awaits and reports the outcome; avoid an unhandled rejection.
+      earlyCacheRevisionProbe.catch(() => { });
+    } catch (e) {
+      earlyCacheRevisionProbe = null;
+    }
+  }
+
   // Initialize
   function init() {
     // Google can isolate an OAuth popup with COOP, which severs window.opener.
@@ -6332,8 +6357,7 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
     if (captureSyncAuthFallback()) return;
 
     // Check if we're on a Vine page
-    const isVinePage = window.location.href.includes('/vine/') ||
-      window.location.hostname.includes('vine.amazon.com');
+    const isVinePage = isVinePageUrl();
 
     // Only run Vine-specific features on Vine pages
     if (isVinePage) {
@@ -6361,7 +6385,9 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
           const recentlySynced = (Date.now() - lastSync) < CONFIG.SYNC_MIN_INTERVAL;
           if (pendingCacheUpdates.size === 0 && lastRevision !== null) {
             try {
-              const remoteRevision = await fetchCacheSyncRevision();
+              const revisionProbe = earlyCacheRevisionProbe || fetchCacheSyncRevision();
+              earlyCacheRevisionProbe = null;
+              const remoteRevision = await revisionProbe;
               if (remoteRevision === lastRevision) {
                 // The local cache already holds everything in the cloud, so
                 // the grid never needs to wait on a full transfer here.
@@ -6461,6 +6487,7 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
   }
 
   if (document.readyState === 'loading') {
+    startEarlyCacheRevisionProbe();
     document.addEventListener('DOMContentLoaded', init);
   } else {
     init();

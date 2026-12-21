@@ -19,8 +19,9 @@ function clone(value) {
   return value === undefined ? undefined : structuredClone(value);
 }
 
-function loadUserscriptHarness({ initialRemote = {}, onRequest = null } = {}) {
+function loadUserscriptHarness({ initialRemote = {}, onRequest = null, extraStorage = [] } = {}) {
   const storage = new Map([
+    ...extraStorage,
     ['vine_sync_session', {
       access_token: 'access-token',
       refresh_token: 'refresh-token',
@@ -210,4 +211,29 @@ test('cache sync exposes the merged remote snapshot before the upload completes'
   harness.context.releaseFirstReplace();
   await within(sync, 100, harness.events);
   assert.equal(harness.remoteCache[INITIAL_ASIN].price, 25);
+});
+
+test('starts the cache revision probe while the document is still loading', async () => {
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const probes = [];
+  loadUserscriptHarness({
+    extraStorage: [['vine_cache_sync_revision', 3]],
+    onRequest: request => {
+      if (!request.url.includes('select=revision')) return false;
+      probes.push(request.url);
+      return true;
+    }
+  });
+  await settle();
+  assert.equal(probes.length, 1);
+
+  const idle = [];
+  loadUserscriptHarness({
+    onRequest: request => {
+      idle.push(request.url);
+      return true;
+    }
+  });
+  await settle();
+  assert.equal(idle.length, 0, 'no probe without a previously applied revision');
 });

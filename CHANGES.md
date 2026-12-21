@@ -1,5 +1,9 @@
 # Amazon Vine Price Display - Change Log
 
+## Version 1.53.15 - Start The Sync Probe During Page Load
+
+- **Performance**: The script now loads at `document-start` so the Cloud Sync revision probe runs while Amazon is still delivering the page. All page changes still wait for the document to finish parsing.
+
 ## Version 1.53.14 - Show Prices Sooner On Connected Devices
 
 - **Performance**: Freshly fetched prices appear immediately on Cloud Sync devices with a ⏳ marker, which becomes 📦 once Supabase confirms the cache write. Seen-state promotion and auto-advance still wait for that confirmation.
