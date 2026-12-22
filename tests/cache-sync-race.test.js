@@ -115,7 +115,7 @@ function loadUserscriptHarness({ initialRemote = {}, onRequest = null, extraStor
 
   const source = fs.readFileSync(SCRIPT_PATH, 'utf8').replace(
     /\n\}\)\(\);\s*$/,
-    '\n;globalThis.__vineTestHooks = { gmFetch, isTileAdvanceSafe, readAutoAdvanceStreak, writeAutoAdvanceStreak, getCacheAsync, setCache, setCachedPrice, markItemSeen, mergeCacheEntries, flushCacheUpdates, syncCacheWithSupabase, hasSavedSearchAlertMonitor: typeof startSavedSearchMonitor === \'function\' };\n})();'
+    '\n;globalThis.__vineTestHooks = { gmFetch, isTileAdvanceSafe, getPageSyncState, isPageSyncCompleteState, readAutoAdvanceStreak, writeAutoAdvanceStreak, getCacheAsync, setCache, setCachedPrice, markItemSeen, mergeCacheEntries, flushCacheUpdates, syncCacheWithSupabase, hasSavedSearchAlertMonitor: typeof startSavedSearchMonitor === \'function\' };\n})();'
   );
   vm.runInNewContext(source, context, { filename: SCRIPT_PATH });
   return {
@@ -325,4 +325,61 @@ test('merge keeps a confirmed seen flag on a timestamp tie', () => {
   assert.equal(mergeCacheEntries(remote, local).B000TIE0001.isSeen, true);
   // And the reverse direction: a remote confirmed flag survives a local false.
   assert.equal(mergeCacheEntries(local, remote).B000TIE0001.isSeen, true);
+});
+
+
+test('page sync dot: red while visible writes are unconfirmed, green after upload', async () => {
+  const harness = loadUserscriptHarness();
+  const hooks = harness.context.__vineTestHooks;
+  // No visible tiles yet and nothing pending: complete on a cloud device.
+  // (tileRegistry is empty in this harness; visibility is exercised through
+  // the pending-write gates below, which is what the dot keys off.)
+  assert.equal(hooks.getPageSyncState().complete, true);
+
+  hooks.setCache({ B000DOT0001: { price: 10, isSeen: false, timestamp: Date.now() } });
+  hooks.markItemSeen('B000DOT0001');
+  const pending = hooks.getPageSyncState();
+  assert.equal(pending.complete, false, 'unconfirmed seen write keeps dot red');
+  assert.equal(hooks.isPageSyncCompleteState(pending), false);
+
+  hooks.flushCacheUpdates(false);
+  // Flushed locally but not yet uploaded: still red.
+  assert.equal(hooks.getPageSyncState().complete, false);
+
+  const sync = hooks.syncCacheWithSupabase();
+  sync.catch(() => { });
+  await within(harness.firstGetStarted, 500, harness.events);
+  harness.context.releaseFirstGet();
+  await within(harness.firstReplaceStarted, 500, harness.events);
+  // Upload in flight: still red.
+  assert.equal(hooks.getPageSyncState().complete, false);
+  harness.context.releaseFirstReplace();
+  await within(sync, 500, harness.events);
+  const done = hooks.getPageSyncState();
+  assert.equal(done.complete, true, 'green once the upload is confirmed');
+  assert.equal(hooks.isPageSyncCompleteState(done), true);
+});
+
+test('page sync dot: red without Cloud Sync, red again after a failed sync', async () => {
+  const harness = loadUserscriptHarness();
+  const hooks = harness.context.__vineTestHooks;
+  harness.storage.delete('vine_sync_session');
+  assert.equal(hooks.getPageSyncState().complete, false, 'no cloud session: red');
+  assert.equal(hooks.getPageSyncState().hasCloud, false);
+
+  const failing = loadUserscriptHarness({
+    onRequest: (request) => {
+      if (!request.url.includes('/rest/v1/vine_sync_documents?')) return false;
+      request.onload({ status: 500, responseText: '{"message":"boom"}' });
+      return true;
+    }
+  });
+  const fhooks = failing.context.__vineTestHooks;
+  fhooks.setCache({ B000DOT0002: { price: 5, isSeen: false, timestamp: Date.now() } });
+  fhooks.markItemSeen('B000DOT0002');
+  fhooks.flushCacheUpdates(false);
+  await assert.rejects(fhooks.syncCacheWithSupabase());
+  const failed = fhooks.getPageSyncState();
+  assert.equal(failed.complete, false, 'failed sync: red');
+  assert.ok(failed.error, 'failure is recorded for the tooltip');
 });
