@@ -1,5 +1,9 @@
 # Amazon Vine Price Display - Change Log
 
+## Version 1.53.25 - Fix Save Settings Doing Nothing
+
+- **Fix**: Clicking Save Settings in Vine Tools threw an error and saved nothing (including the sync-dot position). A modal-local constant shadowed the auto-advance delay variable, so the save handler crashed on assignment in strict mode. Renamed both sides and routed the save through a setter; settings save and apply normally again.
+
 ## Version 1.53.24 - Save Button Dirty State
 
 - **Feature**: The Save Settings button in Vine Tools now shows state at a glance: it turns yellow (and gains a dot) only when there are unsaved changes, and is disabled/greyed when nothing has changed. It re-snapshots after a successful save, so the confirmation reads clean again.

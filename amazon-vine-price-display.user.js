@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Amazon Vine Price Display
 // @namespace    http://tampermonkey.net/
-// @version      1.53.24
+// @version      1.53.25
 // @description  Displays product prices on Amazon Vine items with color-coded indicators and caching
 // @author       Andrew Porzio
 // @updateURL    https://raw.githubusercontent.com/aporzio1/Amazon-Vine-UserScript/main/amazon-vine-price-display.user.js
@@ -493,7 +493,7 @@
   let hideCachedLoaded = false;
   let autoAdvance = false;
   let autoAdvanceLoaded = false;
-  let autoAdvanceDelaySeconds = null; // memoized; null until first read
+  let pageAutoAdvanceDelaySeconds = null; // memoized delay; null until first read
   let colorFilter = { ...CONFIG.DEFAULT_COLOR_FILTER };
   let colorFilterLoaded = false;
 
@@ -614,12 +614,19 @@
   }
 
   function getAutoAdvanceDelaySeconds() {
-    if (autoAdvanceDelaySeconds === null) {
-      autoAdvanceDelaySeconds = normalizeAutoAdvanceDelaySeconds(
+    if (pageAutoAdvanceDelaySeconds === null) {
+      pageAutoAdvanceDelaySeconds = normalizeAutoAdvanceDelaySeconds(
         getStorage(CONFIG.AUTO_ADVANCE_DELAY_KEY, CONFIG.AUTO_ADVANCE_DELAY_DEFAULT_SECONDS)
       );
     }
-    return autoAdvanceDelaySeconds;
+    return pageAutoAdvanceDelaySeconds;
+  }
+
+  // Used by the save handler after writing storage, so the running page
+  // picks up the new delay without a reload.
+  function setAutoAdvanceDelaySeconds(seconds) {
+    pageAutoAdvanceDelaySeconds = normalizeAutoAdvanceDelaySeconds(seconds);
+    return pageAutoAdvanceDelaySeconds;
   }
 
   // Pre-click wait for auto-advance. A saved delay runs exact (0 = the
@@ -5720,7 +5727,7 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
       cachedThresholds = thresholds;
 
       const autoAdvanceEnabled = getStorage(CONFIG.AUTO_ADVANCE_KEY, false);
-      const autoAdvanceDelaySeconds = getStorage(CONFIG.AUTO_ADVANCE_DELAY_KEY, null);
+      const savedAutoAdvanceDelaySeconds = getStorage(CONFIG.AUTO_ADVANCE_DELAY_KEY, null);
       const pageSyncDotMode = getStorage(CONFIG.PAGE_SYNC_DOT_MODE_KEY, 'corner');
       const savedSearches = getStorage(CONFIG.SAVED_SEARCHES_KEY, []);
       const syncSession = getStoredSyncSession();
@@ -5788,7 +5795,7 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
           <div style="margin-top: 8px; margin-left: 26px; display: flex; align-items: center; gap: 8px;">
             <label for="vine-auto-advance-delay" style="font-size: 13px; color: var(--vine-fg);">Delay before advancing (seconds):</label>
             <input type="number" id="vine-auto-advance-delay" min="0" max="10" step="0.1"
-              value="${autoAdvanceDelaySeconds === null ? '' : autoAdvanceDelaySeconds}"
+              value="${savedAutoAdvanceDelaySeconds === null ? '' : savedAutoAdvanceDelaySeconds}"
               placeholder="0.8"
               style="width: 90px; padding: 6px; border: 1px solid var(--vine-border); border-radius: 6px; font-size: 14px;">
           </div>
@@ -6346,10 +6353,10 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
         setStorage(CONFIG.AUTO_ADVANCE_KEY, autoAdvanceCheckbox.checked);
         if (delaySeconds === null || delaySeconds === 0) {
           deleteStorage(CONFIG.AUTO_ADVANCE_DELAY_KEY);
-          autoAdvanceDelaySeconds = CONFIG.AUTO_ADVANCE_DELAY_DEFAULT_SECONDS;
+          setAutoAdvanceDelaySeconds(CONFIG.AUTO_ADVANCE_DELAY_DEFAULT_SECONDS);
         } else {
           setStorage(CONFIG.AUTO_ADVANCE_DELAY_KEY, delaySeconds);
-          autoAdvanceDelaySeconds = delaySeconds;
+          setAutoAdvanceDelaySeconds(delaySeconds);
         }
         let selectedDotMode = 'corner';
         pageSyncDotModeRadios.forEach((radio) => { if (radio.checked) selectedDotMode = radio.value; });

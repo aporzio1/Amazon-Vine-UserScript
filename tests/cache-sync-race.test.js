@@ -115,7 +115,7 @@ function loadUserscriptHarness({ initialRemote = {}, onRequest = null, extraStor
 
   const source = fs.readFileSync(SCRIPT_PATH, 'utf8').replace(
     /\n\}\)\(\);\s*$/,
-    '\n;const __testTiles = new Map();\nfunction registerTestTile(asin, opts) { opts = opts || {}; const item = { isConnected: true }; __testTiles.set(asin, item); const st = tileState(item); st.asin = asin; st.hidden = !!opts.hidden; st.isCached = !!opts.isCached; st.noPrice = !!opts.noPrice; tileRegistry.push(item); return item; }\nfunction setTestTileHidden(asin, hidden) { const item = __testTiles.get(asin); if (item) tileState(item).hidden = hidden; }\n;globalThis.__vineTestHooks = { gmFetch, isTileAdvanceSafe, getPageSyncState, isPageSyncCompleteState, registerTestTile, setTestTileHidden, settingsFormValuesEqual, refreshSaveButtonState, normalizePageSyncDotMode, getPageSyncDotMode, setPageSyncDotMode, isPageSyncDotCursorPage, effectivePageSyncDotMode, pageSyncDotCursorPosition, onPageSyncDotPointerMove, normalizeAutoAdvanceDelaySeconds, autoAdvanceDwellMs, getAutoAdvanceDelaySeconds, readAutoAdvanceStreak, writeAutoAdvanceStreak, getCacheAsync, setCache, setCachedPrice, markItemSeen, mergeCacheEntries, flushCacheUpdates, syncCacheWithSupabase, hasSavedSearchAlertMonitor: typeof startSavedSearchMonitor === \'function\' };\n})();'
+    '\n;const __testTiles = new Map();\nfunction registerTestTile(asin, opts) { opts = opts || {}; const item = { isConnected: true }; __testTiles.set(asin, item); const st = tileState(item); st.asin = asin; st.hidden = !!opts.hidden; st.isCached = !!opts.isCached; st.noPrice = !!opts.noPrice; tileRegistry.push(item); return item; }\nfunction setTestTileHidden(asin, hidden) { const item = __testTiles.get(asin); if (item) tileState(item).hidden = hidden; }\n;globalThis.__vineTestHooks = { gmFetch, isTileAdvanceSafe, getPageSyncState, isPageSyncCompleteState, registerTestTile, setTestTileHidden, settingsFormValuesEqual, refreshSaveButtonState, normalizePageSyncDotMode, getPageSyncDotMode, setPageSyncDotMode, isPageSyncDotCursorPage, effectivePageSyncDotMode, pageSyncDotCursorPosition, onPageSyncDotPointerMove, normalizeAutoAdvanceDelaySeconds, autoAdvanceDwellMs, getAutoAdvanceDelaySeconds, setAutoAdvanceDelaySeconds, readAutoAdvanceStreak, writeAutoAdvanceStreak, getCacheAsync, setCache, setCachedPrice, markItemSeen, mergeCacheEntries, flushCacheUpdates, syncCacheWithSupabase, hasSavedSearchAlertMonitor: typeof startSavedSearchMonitor === \'function\' };\n})();'
   );
   vm.runInNewContext(source, context, { filename: SCRIPT_PATH });
   return {
@@ -554,4 +554,20 @@ test('save button state: form value equality is exact per field', () => {
   assert.equal(eq(null, base), false);
   assert.equal(eq(base, null), false);
   assert.equal(eq(null, null), true, 'both missing match (a === b)');
+});
+
+
+test('save handler delay memo: setter updates what the getter returns', () => {
+  // Regression (v1.53.25): the settings modal declared a const with the
+  // memoized delay's name, shadowing it — every Save click threw
+  // "Assignment to constant variable" before writing anything, so no
+  // setting (including dot mode) ever saved. The memo now has a distinct
+  // name and the save handler goes through this setter.
+  const harness = loadUserscriptHarness();
+  const hooks = harness.context.__vineTestHooks;
+  assert.equal(hooks.getAutoAdvanceDelaySeconds(), 0.8, 'unset memoizes the default');
+  assert.equal(hooks.setAutoAdvanceDelaySeconds(0.2), 0.2);
+  assert.equal(hooks.getAutoAdvanceDelaySeconds(), 0.2, 'getter sees the saved delay');
+  assert.equal(hooks.setAutoAdvanceDelaySeconds(99), 10, 'setter clamps like the reader');
+  assert.equal(hooks.setAutoAdvanceDelaySeconds('bogus'), 0.8, 'setter falls back like the reader');
 });
