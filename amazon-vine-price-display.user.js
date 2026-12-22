@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Amazon Vine Price Display
 // @namespace    http://tampermonkey.net/
-// @version      1.53.23
+// @version      1.53.24
 // @description  Displays product prices on Amazon Vine items with color-coded indicators and caching
 // @author       Andrew Porzio
 // @updateURL    https://raw.githubusercontent.com/aporzio1/Amazon-Vine-UserScript/main/amazon-vine-price-display.user.js
@@ -588,6 +588,29 @@
       CONFIG.AUTO_ADVANCE_DELAY_MAX_SECONDS,
       Math.max(CONFIG.AUTO_ADVANCE_DELAY_MIN_SECONDS, parsed)
     );
+  }
+
+  // Save-button dirty state. The snapshot holds plain form values (numbers
+  // already parsed, strings untrimmed as typed); the save handler parses
+  // the same way, so equality here means "nothing to write".
+  function settingsFormValuesEqual(a, b) {
+    if (!a || !b) return a === b;
+    const keys = Object.keys(a);
+    if (keys.length !== Object.keys(b).length) return false;
+    return keys.every((key) => a[key] === b[key]);
+  }
+
+  // Drives the modal Save button: yellow + enabled only when dirty.
+  // Safe to call before the button exists (returns the dirty flag).
+  function refreshSaveButtonState(button, isDirty) {
+    if (!button) return isDirty;
+    button.disabled = !isDirty;
+    button.classList.toggle('vine-btn-dirty', Boolean(isDirty));
+    button.textContent = isDirty ? 'Save Settings •' : 'Save Settings';
+    button.title = isDirty
+      ? 'You have unsaved changes'
+      : 'No changes to save';
+    return isDirty;
   }
 
   function getAutoAdvanceDelaySeconds() {
@@ -6119,6 +6142,55 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
         legacyImportNote.textContent = 'A token from the previous sync setup was detected. It will be removed after a successful import.';
       }
       let hasUploadedAiKeyBundle = false;
+
+      // Dirty tracking for the Save button: snapshot the form exactly as
+      // Save reads it, compare on any input/change, refresh the button.
+      const readSettingsFormValues = () => {
+        let delay = null;
+        const delayText = autoAdvanceDelayInput.value.trim();
+        if (delayText) {
+          const parsed = Number(delayText);
+          delay = Number.isFinite(parsed) ? parsed : delayText;
+        }
+        let dotMode = 'corner';
+        pageSyncDotModeRadios.forEach((radio) => { if (radio.checked) dotMode = radio.value; });
+        return {
+          greenMin: parseFloat(greenMinInput.value),
+          yellowMin: parseFloat(yellowMinInput.value),
+          redMax: parseFloat(redMaxInput.value),
+          autoAdvance: autoAdvanceCheckbox.checked,
+          autoAdvanceDelay: delay,
+          pageSyncDotMode: dotMode,
+          infiniteScroll: infiniteScrollCheckbox.checked,
+          externalLinks: externalLinksCheckbox.checked,
+          aiProvider: aiProviderSelect.value,
+          openaiKey: openaiKeyInput.value.trim(),
+          openaiModel: openaiModelInput.value.trim(),
+          deepseekKey: deepseekKeyInput.value.trim(),
+          deepseekModel: deepseekModelInput.value.trim(),
+          claudeKey: claudeKeyInput.value.trim(),
+          claudeModel: claudeModelInput.value.trim()
+        };
+      };
+      let savedSettingsSnapshot = readSettingsFormValues();
+      const refreshSaveButtonFromForm = () => refreshSaveButtonState(
+        saveBtn,
+        !settingsFormValuesEqual(readSettingsFormValues(), savedSettingsSnapshot)
+      );
+      [
+        greenMinInput, yellowMinInput, redMaxInput, autoAdvanceDelayInput,
+        openaiKeyInput, openaiModelInput, deepseekKeyInput, deepseekModelInput,
+        claudeKeyInput, claudeModelInput
+      ].forEach((input) => {
+        input.addEventListener('input', refreshSaveButtonFromForm);
+        input.addEventListener('change', refreshSaveButtonFromForm);
+      });
+      [
+        autoAdvanceCheckbox, infiniteScrollCheckbox, externalLinksCheckbox, aiProviderSelect
+      ].forEach((input) => input.addEventListener('change', refreshSaveButtonFromForm));
+      pageSyncDotModeRadios.forEach((radio) => radio.addEventListener('change', refreshSaveButtonFromForm));
+      refreshSaveButtonFromForm();
+
       const renderSyncAccount = () => {
         const session = getStoredSyncSession();
         const connected = Boolean(session);
@@ -6325,6 +6397,10 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
           }
         });
 
+        // Values just written are the new clean baseline (the modal
+        // auto-closes below; if it stays open the button greys out).
+        savedSettingsSnapshot = readSettingsFormValues();
+        refreshSaveButtonFromForm();
         showStatus('Settings saved!');
 
         // Check if we should auto-advance after settings change
@@ -7096,6 +7172,12 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
     }
     .vine-btn-primary:hover:not([disabled]) { background: var(--vine-primary-hover); }
     .vine-btn-primary[disabled] { opacity: 0.5; cursor: not-allowed; }
+    .vine-btn-primary.vine-btn-dirty {
+      background: var(--vine-primary-hover);
+      border-color: #B12704;
+      box-shadow: 0 0 0 2px rgba(255, 184, 0, 0.45);
+    }
+    .vine-btn-primary.vine-btn-dirty:hover:not([disabled]) { background: #F7CA00; }
 
     .vine-btn-secondary {
       background: var(--vine-secondary);

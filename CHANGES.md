@@ -1,5 +1,9 @@
 # Amazon Vine Price Display - Change Log
 
+## Version 1.53.24 - Save Button Dirty State
+
+- **Feature**: The Save Settings button in Vine Tools now shows state at a glance: it turns yellow (and gains a dot) only when there are unsaved changes, and is disabled/greyed when nothing has changed. It re-snapshots after a successful save, so the confirmation reads clean again.
+
 ## Version 1.53.23 - Sync Dot Position Setting
 
 - **Feature**: Price Settings gains a "Page sync dot position" choice: bottom-right corner (default) or follow cursor on queue pages. Cursor mode parks the dot just right of the pointer on /vine/vine-items queue pages (and flips left near the edge); everywhere else it stays in the corner.

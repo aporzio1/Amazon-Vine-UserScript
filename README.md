@@ -51,6 +51,7 @@ This is a userscript version of the Amazon Vine Price Display extension. It work
 - **Unavailable Prices**: Remembers seen items even when Amazon exposes no reliable price, displays a "Price unavailable" badge, and retries the lookup after 12 hours
 - **Cache Indicator**: Shows 📦 icon for cached prices
 - **Pending Indicator**: Shows ⏳ on a fresh price until Cloud Sync confirms it (connected devices only)
+- **Save Button State**: The Vine Tools Save Settings button turns yellow only with unsaved changes and is disabled when clean
 - **Page Sync Dot**: Small red/green dot floating in the bottom-right corner (or following the cursor on queue pages, selectable in Price Settings) — green when the visible items have finished and synced to Cloud Sync, red while still working (filtered-out items do not block green)
 - **Seen Tracking**: Marks items seen as soon as they appear and keeps the mark across reloads and tab switches, including on Cloud Sync devices
 - **Saved Searches**: Save favorite search terms for quick 1-click access;
