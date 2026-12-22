@@ -62,7 +62,8 @@ This is a userscript version of the Amazon Vine Price Display extension. It work
 - **Settings UI**: Access settings from the "Vine Tools" link in the header navigation
 - **Hide Cached Items**: Toggle to hide items you've already viewed
 - **Auto-Advance Pages**: Automatically skip to the next page when all items are hidden (requires "Hide Cached Items" to be enabled); adjustable delay in Price Settings (0-10s, default random 0.4-1.2s); pauses with a notice after 25 consecutive pages
-- **Multi-Variant Listings**: Parent-ASIN tiles resolve the variations Vine actually offers (via the Vine API), showing their ETV or a price range instead of the default child's buybox price
+- **Multi-Variant Listings**: Parent-ASIN tiles show an approximate (~) price from the default variant's product page; opening **See details** captures Amazon's exact ETV from the details modal (read-only, no extra requests) and upgrades the tile to the exact value
+- **Exact ETV Capture**: When you open a tile's details modal, the script reads the modal's Estimated Taxable Value and stores it as exact — future loads show the exact value (no ~) served from cache, synced via Cloud Sync like other prices
 - **Keyword Lists**: Highlight items matching your interest keywords; hide items matching block keywords (cloud-synced)
 - **Sort by Price**: Reorder the items grid low-to-high or high-to-low from the filter bar
 - **Infinite Scroll**: Optionally load the next page inline as you near the bottom; shows a "Load more results" button after several pages load without a scroll

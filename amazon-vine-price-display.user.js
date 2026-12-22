@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Amazon Vine Price Display
 // @namespace    http://tampermonkey.net/
-// @version      1.53.25
+// @version      1.53.26
 // @description  Displays product prices on Amazon Vine items with color-coded indicators and caching
 // @author       Andrew Porzio
 // @updateURL    https://raw.githubusercontent.com/aporzio1/Amazon-Vine-UserScript/main/amazon-vine-price-display.user.js
@@ -892,6 +892,7 @@
       if (extra.priceMax != null && extra.priceMax > price) entry.priceMax = extra.priceMax;
       if (extra.isParent) entry.isParent = true;
       if (extra.isEtv) entry.isEtv = true;
+      if (extra.exactEtv) entry.exactEtv = true;
       if (extra.noPrice) entry.noPrice = true;
       if (extra.approx) entry.approx = true;
     }
@@ -1268,14 +1269,24 @@
     return 'red';
   }
 
-  // priceData: { price, priceMax?, isEtv?, approx? } — priceMax renders a range
+  // priceData: { price, priceMax?, isEtv?, exactEtv?, approx? } — priceMax renders a range
   // (multi-variant listing), approx marks a wrong-variant fallback price.
+  // exactEtv means the price came from Amazon's own details modal; it always
+  // wins over approx display even if a stale approx flag rides along.
   function formatPriceLabel(priceData) {
     const base = `$${priceData.price.toFixed(2)}`;
     if (priceData.priceMax != null && priceData.priceMax > priceData.price) {
       return `${base}–$${priceData.priceMax.toFixed(2)}`;
     }
-    return priceData.approx ? `~${base}` : base;
+    return (priceData.approx && !priceData.exactEtv) ? `~${base}` : base;
+  }
+
+  // Modal tax values arrive as text like "$24.99". Pure parser so it can be
+  // unit-tested without a DOM; rejects anything without a plausible amount.
+  function parseModalEtvText(text) {
+    const price = parsePriceText(text);
+    if (price === null || price <= 0) return null;
+    return price;
   }
 
   function appendCacheStateIndicators(badge, isCached, isSeen) {
@@ -1321,7 +1332,9 @@
     const priceText = document.createElement('span');
     priceText.className = 'vine-price-text';
     priceText.textContent = label;
-    if (priceData.isEtv) {
+    if (priceData.exactEtv) {
+      priceText.title = 'Exact ETV from Vine details modal';
+    } else if (priceData.isEtv) {
       priceText.title = 'ETV (estimated tax value) reported by Vine';
     } else if (priceData.approx) {
       priceText.title = 'Approximate — Amazon showed a different variant of this listing';
@@ -1372,7 +1385,7 @@
     if (!s) {
       s = {
         asin: null, isParent: false,
-        price: null, priceMax: null, isEtv: false, approx: false,
+        price: null, priceMax: null, isEtv: false, exactEtv: false, approx: false,
         isCached: false, noPrice: false,
         seen: false, seenPersisted: false, wasSeenBeforeLoad: false, knownBeforeLoad: false,
         hidden: false, color: null,
@@ -1713,7 +1726,8 @@
               setCachedPrice(asin, price, true, {
                 priceMax: s.priceMax != null ? s.priceMax : null,
                 isParent: s.isParent,
-                isEtv: s.isEtv
+                isEtv: s.isEtv,
+                exactEtv: s.exactEtv || undefined
               });
               s.seenPersisted = true;
             }
@@ -1810,6 +1824,7 @@
           const staleApproxEntry = !!(
             cached
             && cached.approx === true
+            && cached.exactEtv !== true
             && !(typeof cached.timestamp === 'number'
               && Date.now() - cached.timestamp <= CONFIG.APPROX_PRICE_TTL)
           );
@@ -1820,7 +1835,8 @@
             s.price = cached.price;
             if (cached.priceMax != null) s.priceMax = cached.priceMax;
             s.isEtv = !!cached.isEtv;
-            s.approx = cached.approx === true;
+            s.exactEtv = cached.exactEtv === true;
+            s.approx = cached.approx === true && !s.exactEtv;
             // Default to true for legacy cache entries without isSeen property
             const isSeen = cached.isSeen !== undefined ? cached.isSeen : true;
             s.wasSeenBeforeLoad = !!isSeen;
@@ -1828,7 +1844,7 @@
 
             const color = getPriceColorSync(cached.price);
             const badge = createPriceBadge(
-              { price: cached.price, priceMax: cached.priceMax, isEtv: cached.isEtv, approx: cached.approx === true },
+              { price: cached.price, priceMax: cached.priceMax, isEtv: cached.isEtv, exactEtv: cached.exactEtv === true, approx: cached.approx === true && cached.exactEtv !== true },
               true, isSeen, color
             );
             attachExternalLinks(badge, asin, getTileTitle(item));
@@ -2501,6 +2517,195 @@
     }
 
     if (items.length > 0) processBatch(items, isInitialLoad);
+  }
+
+  // ---- Exact ETV capture from Amazon's own details modal (read-only) ----
+  // Opening "See details" makes Amazon populate
+  // #vvp-product-details-modal--tax-value-string with the exact ETV for the
+  // offered variant. We only OBSERVE that value: no fetches, no clicks, no
+  // writes into Amazon's DOM, and never a call to /vine/api/recommendations/*
+  // (prefetching those recIds caused server-side 403s on real requests).
+  // This upgrades parent-ASIN approx (~) prices to exact ETVs over time at
+  // zero extra requests. The pending/ASIN mapping comes from the grid tile
+  // the user actually clicked — never from the request popover's tile clone.
+  const MODAL_ETV_TAX_SELECTOR = '#vvp-product-details-modal--tax-value-string';
+  const MODAL_ETV_TAX_SPINNER_SELECTOR = '#vvp-product-details-modal--tax-spinner';
+  const MODAL_ETV_TIMEOUT_MS = 30000;
+  const MODAL_ETV_POLL_MS = 250;
+  let modalEtvPending = null; // { asin, item, startedAt, timer }
+
+  function clearModalEtvPending() {
+    if (modalEtvPending && modalEtvPending.timer) clearTimeout(modalEtvPending.timer);
+    modalEtvPending = null;
+  }
+
+  function readModalEtvValue() {
+    const el = document.querySelector(MODAL_ETV_TAX_SELECTOR);
+    if (!el) return null;
+    return parseModalEtvText(el.textContent || '');
+  }
+
+  function modalEtvSpinnerVisible(modalEl) {
+    const spinner = modalEl ? modalEl.querySelector(MODAL_ETV_TAX_SPINNER_SELECTOR) : null;
+    if (!spinner) return false;
+    // Amazon hides the spinner once the value lands; treat a visible,
+    // rendered spinner as still-loading. A missing computed style (test
+    // doubles) falls back to "not loading" so parsers can decide.
+    if (typeof getComputedStyle !== 'function') return false;
+    try {
+      const style = getComputedStyle(spinner);
+      return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0';
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function recordModalExactEtv(asin, item, etv) {
+    if (!asin || typeof etv !== 'number' || !(etv > 0)) return false;
+    const targetItem = item && item.isConnected ? item : findTileByAsin(asin);
+    if (!targetItem) {
+      // No live tile on this page (modal opened from elsewhere): still cache
+      // the exact value so the next grid load serves it directly.
+      setCachedPrice(asin, etv, true, { isEtv: true, exactEtv: true });
+      console.log(`[Vine] Exact ETV captured for ${asin}: $${etv.toFixed(2)} (no live tile)`);
+      return true;
+    }
+    const s = tileState(targetItem);
+    // Already exact at the same value: nothing to upgrade.
+    if (s.exactEtv && typeof s.price === 'number' && Math.abs(s.price - etv) < 0.005) return false;
+    const wasApprox = s.approx === true;
+    const color = getPriceColorSync(etv);
+    const isSeen = s.wasSeenBeforeLoad === true || s.seen === true;
+    s.price = etv;
+    s.priceMax = null;
+    s.isEtv = true;
+    s.exactEtv = true;
+    s.approx = false;
+    s.noPrice = false;
+    const cacheWrite = setCachedPrice(asin, etv, true, {
+      isParent: s.isParent,
+      isEtv: true,
+      exactEtv: true
+    });
+    const renderExact = (cloudPending) => {
+      s.isCached = !cloudPending;
+      const badge = createPriceBadge(
+        { price: etv, isEtv: true, exactEtv: true },
+        !cloudPending, isSeen, color
+      );
+      if (cloudPending) appendCloudPendingIndicator(badge);
+      attachExternalLinks(badge, asin, getTileTitle(targetItem));
+      attachBadgeToTile(targetItem, badge);
+    };
+    renderExact(cacheWrite.cloudPending);
+    if (cacheWrite.cloudPending) {
+      pendingCacheConfirmations.set(asin, {
+        timestamp: cacheWrite.timestamp,
+        onConfirmed: () => {
+          renderExact(false);
+          checkAndAutoAdvance();
+        }
+      });
+    }
+    applyColorFilter(targetItem, color);
+    updatePageSyncDot();
+    scheduleSortRefresh();
+    console.log(`[Vine] Exact ETV captured for ${asin}: $${etv.toFixed(2)}${wasApprox ? ' (upgraded from approx)' : ''}`);
+    return true;
+  }
+
+  function findTileByAsin(asin) {
+    if (!asin) return null;
+    const root = vineItemsRoot();
+    const tiles = root.querySelectorAll
+      ? Array.from(root.querySelectorAll('.vvp-item-tile, [data-recommendation-id]'))
+      : [];
+    for (const tile of tiles) {
+      const input = tile.querySelector
+        ? tile.querySelector('.vvp-details-btn input, input[data-recommendation-id]')
+        : null;
+      const inputAsin = input && input.dataset ? input.dataset.asin : null;
+      const link = tile.querySelector ? tile.querySelector('a[href*="/dp/"]') : null;
+      const tileAsin = (inputAsin && /^[A-Z0-9]{10}$/i.test(inputAsin))
+        ? inputAsin.toUpperCase()
+        : (link ? extractASIN(link.href || '') : null);
+      if (tileAsin === asin) return tile;
+    }
+    // Fall back to already-processed tiles (e.g. after infinite-scroll churn).
+    for (const tile of tileRegistry) {
+      const s = tileStates.get(tile);
+      if (s && s.asin === asin && tile.isConnected) return tile;
+    }
+    return null;
+  }
+
+  function pollModalEtv() {
+    if (!modalEtvPending) return;
+    const pending = modalEtvPending;
+    const modalEl = document.querySelector('#vvp-product-details-modal--content')
+      || document.querySelector(MODAL_ETV_TAX_SELECTOR);
+    const timedOut = Date.now() - pending.startedAt > MODAL_ETV_TIMEOUT_MS;
+    if (!timedOut && !modalEtvSpinnerVisible(modalEl)) {
+      const etv = readModalEtvValue();
+      if (etv !== null) {
+        clearModalEtvPending();
+        recordModalExactEtv(pending.asin, pending.item, etv);
+        return;
+      }
+    }
+    if (timedOut) {
+      // Amazon never populated a value (error alert, out of stock, slow
+      // modal): drop the watch silently. The tile keeps its current badge.
+      clearModalEtvPending();
+      return;
+    }
+    pending.timer = setTimeout(pollModalEtv, MODAL_ETV_POLL_MS);
+  }
+
+  function armModalEtvCapture(asin, item) {
+    if (!asin) return;
+    clearModalEtvPending();
+    modalEtvPending = { asin, item: item || null, startedAt: Date.now(), timer: null };
+    // Amazon may reuse a stale value from a previous modal open; only accept
+    // a value that appears after this arm. The poll itself is the guard —
+    // empty/spinner states keep waiting, timeout drops the watch.
+    modalEtvPending.timer = setTimeout(pollModalEtv, MODAL_ETV_POLL_MS);
+  }
+
+  // Grid-scoped click watch: remember which tile's "See details" was opened.
+  // Scoped to the grid root so the request popover's cloned tile can never
+  // set the pending ASIN. Read-only: we never preventDefault or stop the
+  // click, so Amazon's own modal flow runs untouched.
+  let modalEtvClickWatchAttached = false;
+  function attachModalEtvCapture() {
+    if (modalEtvClickWatchAttached) return;
+    modalEtvClickWatchAttached = true;
+    const root = vineItemsRoot();
+    const target = root === document ? document.body : root;
+    if (!target || typeof target.addEventListener !== 'function') return;
+    target.addEventListener('click', (event) => {
+      try {
+        const el = event.target;
+        if (!el || typeof el.closest !== 'function') return;
+        const grid = vineItemsRoot();
+        const detailsInput = el.closest('.vvp-details-btn input, input[data-recommendation-id]');
+        if (!detailsInput) return;
+        // Ignore clicks inside our own overlays/badges.
+        if (el.closest && el.closest('#vine-overlay-root')) return;
+        const tile = detailsInput.closest('.vvp-item-tile');
+        // Grid scope check: the clicked tile must live inside the grid.
+        if (tile && grid !== document && !grid.contains(tile)) return;
+        const asinRaw = detailsInput.dataset ? detailsInput.dataset.asin : null;
+        let asin = (asinRaw && /^[A-Z0-9]{10}$/i.test(asinRaw)) ? asinRaw.toUpperCase() : null;
+        if (!asin && tile) {
+          const link = tile.querySelector ? tile.querySelector('a[href*="/dp/"]') : null;
+          asin = link ? extractASIN(link.href || '') : null;
+        }
+        if (asin) armModalEtvCapture(asin, tile);
+      } catch (e) {
+        // Observation must never break Amazon's click handling.
+      }
+    }, true);
   }
 
   // NOTE: a whole-body MutationObserver used to drive reactive re-processing
@@ -7750,6 +7955,7 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
       createSettingsUI();
       createGoldPill();
       createPageSyncDot();
+      attachModalEtvCapture();
       updatePageSyncDot();
       // Gold snapshot: parse locally when already on Account; otherwise a
       // throttled background refresh (6h TTL). Never blocks the grid.

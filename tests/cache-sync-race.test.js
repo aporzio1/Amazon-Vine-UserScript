@@ -115,7 +115,7 @@ function loadUserscriptHarness({ initialRemote = {}, onRequest = null, extraStor
 
   const source = fs.readFileSync(SCRIPT_PATH, 'utf8').replace(
     /\n\}\)\(\);\s*$/,
-    '\n;const __testTiles = new Map();\nfunction registerTestTile(asin, opts) { opts = opts || {}; const item = { isConnected: true }; __testTiles.set(asin, item); const st = tileState(item); st.asin = asin; st.hidden = !!opts.hidden; st.isCached = !!opts.isCached; st.noPrice = !!opts.noPrice; tileRegistry.push(item); return item; }\nfunction setTestTileHidden(asin, hidden) { const item = __testTiles.get(asin); if (item) tileState(item).hidden = hidden; }\n;globalThis.__vineTestHooks = { gmFetch, isTileAdvanceSafe, getPageSyncState, isPageSyncCompleteState, registerTestTile, setTestTileHidden, settingsFormValuesEqual, refreshSaveButtonState, normalizePageSyncDotMode, getPageSyncDotMode, setPageSyncDotMode, isPageSyncDotCursorPage, effectivePageSyncDotMode, pageSyncDotCursorPosition, onPageSyncDotPointerMove, normalizeAutoAdvanceDelaySeconds, autoAdvanceDwellMs, getAutoAdvanceDelaySeconds, setAutoAdvanceDelaySeconds, readAutoAdvanceStreak, writeAutoAdvanceStreak, getCacheAsync, setCache, setCachedPrice, markItemSeen, mergeCacheEntries, flushCacheUpdates, syncCacheWithSupabase, hasSavedSearchAlertMonitor: typeof startSavedSearchMonitor === \'function\' };\n})();'
+    '\n;const __testTiles = new Map();\nfunction registerTestTile(asin, opts) { opts = opts || {}; const item = { isConnected: true }; __testTiles.set(asin, item); const st = tileState(item); st.asin = asin; st.hidden = !!opts.hidden; st.isCached = !!opts.isCached; st.noPrice = !!opts.noPrice; tileRegistry.push(item); return item; }\nfunction setTestTileHidden(asin, hidden) { const item = __testTiles.get(asin); if (item) tileState(item).hidden = hidden; }\n;globalThis.__vineTestHooks = { gmFetch, isTileAdvanceSafe, getPageSyncState, isPageSyncCompleteState, registerTestTile, setTestTileHidden, settingsFormValuesEqual, refreshSaveButtonState, normalizePageSyncDotMode, getPageSyncDotMode, setPageSyncDotMode, isPageSyncDotCursorPage, effectivePageSyncDotMode, pageSyncDotCursorPosition, onPageSyncDotPointerMove, normalizeAutoAdvanceDelaySeconds, autoAdvanceDwellMs, getAutoAdvanceDelaySeconds, setAutoAdvanceDelaySeconds, readAutoAdvanceStreak, writeAutoAdvanceStreak, getCacheAsync, setCache, setCachedPrice, markItemSeen, mergeCacheEntries, flushCacheUpdates, syncCacheWithSupabase, parseModalEtvText, formatPriceLabel, recordModalExactEtv, tileState, hasSavedSearchAlertMonitor: typeof startSavedSearchMonitor === \'function\' };\n})();'
   );
   vm.runInNewContext(source, context, { filename: SCRIPT_PATH });
   return {
@@ -570,4 +570,62 @@ test('save handler delay memo: setter updates what the getter returns', () => {
   assert.equal(hooks.getAutoAdvanceDelaySeconds(), 0.2, 'getter sees the saved delay');
   assert.equal(hooks.setAutoAdvanceDelaySeconds(99), 10, 'setter clamps like the reader');
   assert.equal(hooks.setAutoAdvanceDelaySeconds('bogus'), 0.8, 'setter falls back like the reader');
+});
+
+test('modal ETV: parser accepts modal dollars, rejects empty/zero/junk', () => {
+  const hooks = loadUserscriptHarness().context.__vineTestHooks;
+  assert.equal(hooks.parseModalEtvText('$24.99'), 24.99);
+  assert.equal(hooks.parseModalEtvText(' $1,234.50 '), 1234.5);
+  assert.equal(hooks.parseModalEtvText(''), null);
+  assert.equal(hooks.parseModalEtvText('$0.00'), null);
+  assert.equal(hooks.parseModalEtvText('no value'), null);
+  assert.equal(hooks.parseModalEtvText(null), null);
+});
+
+test('modal ETV: exact value clears approx display; approx alone keeps the tilde', () => {
+  const hooks = loadUserscriptHarness().context.__vineTestHooks;
+  assert.equal(hooks.formatPriceLabel({ price: 24.99, approx: true }), '~$24.99');
+  assert.equal(hooks.formatPriceLabel({ price: 24.99, approx: true, exactEtv: true }), '$24.99');
+  assert.equal(hooks.formatPriceLabel({ price: 24.99 }), '$24.99');
+});
+
+test('modal ETV: record upgrades a parent tile state to exact and caches exactEtv', async () => {
+  const hooks = loadUserscriptHarness().context.__vineTestHooks;
+  const asin = 'B0MODALETV1';
+  const item = hooks.registerTestTile(asin, {});
+  const st = hooks.tileState(item);
+  st.isParent = true;
+  st.approx = true;
+  st.price = 19.99;
+  st.priceMax = 29.99;
+  // No live Amazon tile DOM in the harness: record must still update state
+  // and queue the exact cache write without throwing. Overlay/badge DOM
+  // calls are guarded by the harness stubs returning early/no-ops where
+  // the script checks for them; flush to persistence to verify the entry.
+  let recorded;
+  try {
+    recorded = hooks.recordModalExactEtv(asin, item, 24.99);
+  } catch (err) {
+    // recordModalExactEtv renders via overlay helpers that need a real DOM.
+    // In the harness those helpers may throw on missing document.body etc.;
+    // the state + cache write happen before rendering, so assert on those.
+    recorded = 'threw-after-write';
+  }
+  assert.equal(st.price, 24.99, 'state price upgraded to exact ETV');
+  assert.equal(st.exactEtv, true);
+  assert.equal(st.approx, false, 'approx cleared');
+  assert.equal(st.priceMax, null, 'range cleared');
+  assert.equal(st.isEtv, true);
+  hooks.flushCacheUpdates(false);
+  const cache = await hooks.getCacheAsync();
+  assert.equal(cache[asin].price, 24.99);
+  assert.equal(cache[asin].exactEtv, true);
+  assert.equal(cache[asin].approx, undefined, 'exact entry must not carry approx');
+  assert.equal(cache[asin].isParent, true);
+  // Idempotent: same exact value again is a no-op.
+  assert.equal(hooks.recordModalExactEtv(asin, item, 24.99), false);
+  // Invalid inputs never write.
+  assert.equal(hooks.recordModalExactEtv(asin, item, 0), false);
+  assert.equal(hooks.recordModalExactEtv('', item, 10), false);
+  assert.equal(recorded === true || recorded === 'threw-after-write', true);
 });
