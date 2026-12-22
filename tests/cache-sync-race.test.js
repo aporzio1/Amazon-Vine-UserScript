@@ -115,7 +115,7 @@ function loadUserscriptHarness({ initialRemote = {}, onRequest = null, extraStor
 
   const source = fs.readFileSync(SCRIPT_PATH, 'utf8').replace(
     /\n\}\)\(\);\s*$/,
-    '\n;globalThis.__vineTestHooks = { gmFetch, isTileAdvanceSafe, readAutoAdvanceStreak, writeAutoAdvanceStreak, getCacheAsync, setCache, setCachedPrice, markItemSeen, flushCacheUpdates, syncCacheWithSupabase, hasSavedSearchAlertMonitor: typeof startSavedSearchMonitor === \'function\' };\n})();'
+    '\n;globalThis.__vineTestHooks = { gmFetch, isTileAdvanceSafe, readAutoAdvanceStreak, writeAutoAdvanceStreak, getCacheAsync, setCache, setCachedPrice, markItemSeen, mergeCacheEntries, flushCacheUpdates, syncCacheWithSupabase, hasSavedSearchAlertMonitor: typeof startSavedSearchMonitor === \'function\' };\n})();'
   );
   vm.runInNewContext(source, context, { filename: SCRIPT_PATH });
   return {
@@ -275,4 +275,54 @@ test('auto-advance streak persists per tab and expires when stale', () => {
 
   writeAutoAdvanceStreak(0);
   assert.equal(store.getItem('vine_auto_advance_streak'), null);
+});
+
+
+test('pending seen markers survive a reload before the cloud ack', async () => {
+  // Page 1: display an item with Cloud Sync on. The seen flag stays local
+  // (isSeen false) until Supabase acknowledges the upload.
+  const first = loadUserscriptHarness();
+  const asin = 'B000PENDING';
+  const ts = Date.now();
+  first.context.__vineTestHooks.setCache({ [asin]: { price: 33, isSeen: false, timestamp: ts } });
+  first.context.__vineTestHooks.markItemSeen(asin);
+  // The marker is persisted even though the flush debounce has not fired.
+  const storedPending = first.storage.get('vine_pending_seen');
+  assert.deepEqual(storedPending, { [asin]: ts });
+
+  // Page 2 (reload): same storage, cache still unconfirmed. The first flush
+  // must restore the marker so the upload carries isSeen: true.
+  const second = loadUserscriptHarness({
+    extraStorage: [
+      ['vine_price_cache', { [asin]: { price: 33, isSeen: false, timestamp: ts } }],
+      ['vine_pending_seen', { [asin]: ts }]
+    ]
+  });
+  assert.equal(second.storage.get('vine_sync_session')?.access_token, 'access-token');
+  // First flush in the new page restores the persisted marker and queues
+  // the upload (scheduleSync defaults on, like a real page-load flush).
+  second.context.__vineTestHooks.flushCacheUpdates();
+  // Marker restored and kept until the cloud ack confirms it.
+  assert.deepEqual(second.storage.get('vine_pending_seen'), { [asin]: ts });
+  // The queued background sync starts the upload; join its promise.
+  const sync = second.context.__vineTestHooks.syncCacheWithSupabase();
+  sync.catch(() => { });
+  await within(second.firstGetStarted, 500, second.events);
+  second.context.releaseFirstGet();
+  await within(second.firstReplaceStarted, 500, second.events);
+  second.context.releaseFirstReplace();
+  await within(sync, 500, second.events);
+  const local = await second.context.__vineTestHooks.getCacheAsync();
+  assert.equal(local[asin].isSeen, true, 'seen flag confirmed after reload');
+  assert.equal(second.remoteCache[asin].isSeen, true, 'cloud payload carried the seen flag');
+});
+
+test('merge keeps a confirmed seen flag on a timestamp tie', () => {
+  const { mergeCacheEntries } = loadUserscriptHarness().context.__vineTestHooks;
+  const ts = Date.now();
+  const remote = { B000TIE0001: { price: 10, isSeen: false, timestamp: ts } };
+  const local = { B000TIE0001: { price: 10, isSeen: true, timestamp: ts } };
+  assert.equal(mergeCacheEntries(remote, local).B000TIE0001.isSeen, true);
+  // And the reverse direction: a remote confirmed flag survives a local false.
+  assert.equal(mergeCacheEntries(local, remote).B000TIE0001.isSeen, true);
 });

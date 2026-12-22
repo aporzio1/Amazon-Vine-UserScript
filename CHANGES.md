@@ -1,5 +1,11 @@
 # Amazon Vine Price Display - Change Log
 
+## Version 1.53.18 - Keep Seen Marks Across Reloads
+
+- **Fix**: Seen markers on Cloud Sync devices are now persisted immediately and flushed when the tab is hidden, blurred, or unloaded, so a quick reload or tab switch on Recommended for You no longer loses the seen flag before Supabase confirms it.
+- **Fix**: A pending seen marker left behind by an interrupted page is restored on the next load and uploaded with the seen flag set, instead of the item staying unseen forever.
+- **Fix**: Cache merges now keep a confirmed seen flag when local and remote entries share a timestamp, so a stale unconfirmed copy cannot clobber it.
+
 ## Version 1.53.17 - Gold Status Tracker
 
 - **Feature**: Vine Tools → Stats now leads with a Gold status panel: orders this period (vs 80), review-to-order ratio (vs 90%), insightfulness (vs Excellent), evaluation-period dates with days remaining, total reviews, media-review %, and a clear On track / At risk verdict.
