@@ -1,5 +1,12 @@
 # Amazon Vine Price Display - Change Log
 
+## Version 1.53.26 - Exact ETV Capture From Details Modal
+
+- **Feature**: Opening a tile's **See details** modal now captures Amazon's exact Estimated Taxable Value (read-only observation of `#vvp-product-details-modal--tax-value-string`; zero extra requests, no clicks, no writes into Amazon's DOM). The tile upgrades in place from its approximate (~) parent-variant price to the exact value, and the exact value is cached and Cloud-Synced like other prices — future loads serve it directly with no ~ and no refetch. Parent-ASIN tiles (~40% of a typical page) otherwise have no exact-price path.
+- **Safety**: The ASIN mapping comes only from the grid tile that was clicked (grid-scoped listener; the request popover's cloned tile can never arm a capture). The poll waits for Amazon's spinner to clear, times out after 30s if Amazon never populates a value, and never calls `/vine/api/recommendations/*` — that endpoint's prefetch history (server-side 403s on real requests) stays banned.
+- **Cache**: Exact entries carry `exactEtv: true` and are exempt from the short approx-prices TTL, so they serve for the full 7-day cache lifetime. Badge tooltip reads "Exact ETV from Vine details modal".
+- **Docs**: README multi-variant line corrected (it still claimed Vine-API resolution).
+
 ## Version 1.53.25 - Fix Save Settings Doing Nothing
 
 - **Fix**: Clicking Save Settings in Vine Tools threw an error and saved nothing (including the sync-dot position). A modal-local constant shadowed the auto-advance delay variable, so the save handler crashed on assignment in strict mode. Renamed both sides and routed the save through a setter; settings save and apply normally again.
