@@ -1,5 +1,9 @@
 # Amazon Vine Price Display - Change Log
 
+## Version 1.53.22 - Adjustable Auto-Advance Delay
+
+- **Feature**: Price Settings gains a "Delay before advancing (seconds)" control for auto-advance (0-10s). Set it low (for example 0.2) to move through all-hidden pages faster, up to 10s to slow down. Blank or 0 restores the random 0.4-1.2s dwell. The usual 1s settle check before the wait still applies.
+
 ## Version 1.53.21 - Sync Dot Ignores Filtered-Out Items
 
 - **Fix**: The floating page sync dot no longer stays red on a page where everything is filtered out. It now keys only off visible items: pending writes for hidden items do not block green, and a fully filtered page turns green once its own upload lands.

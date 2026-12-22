@@ -60,7 +60,7 @@ This is a userscript version of the Amazon Vine Price Display extension. It work
 - **Keyboard Shortcuts**: Navigate faster with keyboard shortcuts—double-tap V to open tools, ESC to close, arrow keys for pagination
 - **Settings UI**: Access settings from the "Vine Tools" link in the header navigation
 - **Hide Cached Items**: Toggle to hide items you've already viewed
-- **Auto-Advance Pages**: Automatically skip to the next page when all items are hidden (requires "Hide Cached Items" to be enabled); pauses with a notice after 25 consecutive pages
+- **Auto-Advance Pages**: Automatically skip to the next page when all items are hidden (requires "Hide Cached Items" to be enabled); adjustable delay in Price Settings (0-10s, default random 0.4-1.2s); pauses with a notice after 25 consecutive pages
 - **Multi-Variant Listings**: Parent-ASIN tiles resolve the variations Vine actually offers (via the Vine API), showing their ETV or a price range instead of the default child's buybox price
 - **Keyword Lists**: Highlight items matching your interest keywords; hide items matching block keywords (cloud-synced)
 - **Sort by Price**: Reorder the items grid low-to-high or high-to-low from the filter bar

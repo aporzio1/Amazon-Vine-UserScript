@@ -115,7 +115,7 @@ function loadUserscriptHarness({ initialRemote = {}, onRequest = null, extraStor
 
   const source = fs.readFileSync(SCRIPT_PATH, 'utf8').replace(
     /\n\}\)\(\);\s*$/,
-    '\n;const __testTiles = new Map();\nfunction registerTestTile(asin, opts) { opts = opts || {}; const item = { isConnected: true }; __testTiles.set(asin, item); const st = tileState(item); st.asin = asin; st.hidden = !!opts.hidden; st.isCached = !!opts.isCached; st.noPrice = !!opts.noPrice; tileRegistry.push(item); return item; }\nfunction setTestTileHidden(asin, hidden) { const item = __testTiles.get(asin); if (item) tileState(item).hidden = hidden; }\n;globalThis.__vineTestHooks = { gmFetch, isTileAdvanceSafe, getPageSyncState, isPageSyncCompleteState, registerTestTile, setTestTileHidden, readAutoAdvanceStreak, writeAutoAdvanceStreak, getCacheAsync, setCache, setCachedPrice, markItemSeen, mergeCacheEntries, flushCacheUpdates, syncCacheWithSupabase, hasSavedSearchAlertMonitor: typeof startSavedSearchMonitor === \'function\' };\n})();'
+    '\n;const __testTiles = new Map();\nfunction registerTestTile(asin, opts) { opts = opts || {}; const item = { isConnected: true }; __testTiles.set(asin, item); const st = tileState(item); st.asin = asin; st.hidden = !!opts.hidden; st.isCached = !!opts.isCached; st.noPrice = !!opts.noPrice; tileRegistry.push(item); return item; }\nfunction setTestTileHidden(asin, hidden) { const item = __testTiles.get(asin); if (item) tileState(item).hidden = hidden; }\n;globalThis.__vineTestHooks = { gmFetch, isTileAdvanceSafe, getPageSyncState, isPageSyncCompleteState, registerTestTile, setTestTileHidden, normalizeAutoAdvanceDelaySeconds, autoAdvanceDwellMs, getAutoAdvanceDelaySeconds, readAutoAdvanceStreak, writeAutoAdvanceStreak, getCacheAsync, setCache, setCachedPrice, markItemSeen, mergeCacheEntries, flushCacheUpdates, syncCacheWithSupabase, hasSavedSearchAlertMonitor: typeof startSavedSearchMonitor === \'function\' };\n})();'
   );
   vm.runInNewContext(source, context, { filename: SCRIPT_PATH });
   return {
@@ -415,4 +415,37 @@ test('page sync dot: red without Cloud Sync, red again after a failed sync', asy
   const failed = fhooks.getPageSyncState();
   assert.equal(failed.complete, false, 'failed sync: red');
   assert.ok(failed.error, 'failure is recorded for the tooltip');
+});
+
+
+test('auto-advance delay: normalization clamps and falls back', () => {
+  const hooks = loadUserscriptHarness().context.__vineTestHooks;
+  assert.equal(hooks.normalizeAutoAdvanceDelaySeconds(0), 0);
+  assert.equal(hooks.normalizeAutoAdvanceDelaySeconds(0.2), 0.2);
+  assert.equal(hooks.normalizeAutoAdvanceDelaySeconds(10), 10);
+  assert.equal(hooks.normalizeAutoAdvanceDelaySeconds(99), 10, 'clamped to max');
+  assert.equal(hooks.normalizeAutoAdvanceDelaySeconds(-3), 0, 'clamped to min');
+  assert.equal(hooks.normalizeAutoAdvanceDelaySeconds('1.5'), 1.5);
+  assert.equal(hooks.normalizeAutoAdvanceDelaySeconds('bogus'), 0.8, 'unusable falls back to default');
+  assert.equal(hooks.normalizeAutoAdvanceDelaySeconds(undefined), 0.8);
+  assert.equal(hooks.normalizeAutoAdvanceDelaySeconds(null), 0.8);
+});
+
+test('auto-advance delay: dwell is exact when set, random range when 0/default', () => {
+  const hooks = loadUserscriptHarness().context.__vineTestHooks;
+  assert.equal(hooks.autoAdvanceDwellMs(0.2, 0.5), 200);
+  assert.equal(hooks.autoAdvanceDwellMs(2, 0.5), 2000);
+  assert.equal(hooks.autoAdvanceDwellMs(0, 0), 400, '0 keeps the legacy random dwell floor');
+  assert.equal(hooks.autoAdvanceDwellMs(0, 1), 1200, '0 keeps the legacy random dwell ceiling');
+  assert.equal(hooks.autoAdvanceDwellMs(0, 0.5), 800);
+  assert.equal(hooks.autoAdvanceDwellMs(undefined, 0.5), 800, 'unset uses the 0.8s default exactly');
+});
+
+test('auto-advance delay: saved setting is read back; blank storage uses default', () => {
+  const saved = loadUserscriptHarness({
+    extraStorage: [['vine_auto_advance_delay_seconds', 0.25]]
+  });
+  assert.equal(saved.context.__vineTestHooks.getAutoAdvanceDelaySeconds(), 0.25);
+  const fresh = loadUserscriptHarness();
+  assert.equal(fresh.context.__vineTestHooks.getAutoAdvanceDelaySeconds(), 0.8);
 });

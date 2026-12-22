@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Amazon Vine Price Display
 // @namespace    http://tampermonkey.net/
-// @version      1.53.21
+// @version      1.53.22
 // @description  Displays product prices on Amazon Vine items with color-coded indicators and caching
 // @author       Andrew Porzio
 // @updateURL    https://raw.githubusercontent.com/aporzio1/Amazon-Vine-UserScript/main/amazon-vine-price-display.user.js
@@ -37,6 +37,7 @@
     THRESHOLDS_KEY: 'vine_price_thresholds',
     HIDE_CACHED_KEY: 'vine_hide_cached',
     AUTO_ADVANCE_KEY: 'vine_auto_advance',
+    AUTO_ADVANCE_DELAY_KEY: 'vine_auto_advance_delay_seconds',
     SAVED_SEARCHES_KEY: 'vine_saved_searches',
     SAVED_SEARCHES_TIMESTAMP_KEY: 'vine_saved_searches_timestamp',
     KEYWORD_LISTS_KEY: 'vine_keyword_lists',
@@ -80,8 +81,11 @@
     REQUEST_TIMEOUT: 60000, // default cap for gmFetch requests (AI generation can be slow)
     SYNC_REQUEST_TIMEOUT: 120000, // generous: a full cache transfer can be large; the grid has its own shorter deadline
     AUTO_ADVANCE_MAX_STREAK: 25, // consecutive auto-advanced pages before pausing for the user
-    AUTO_ADVANCE_DWELL_MIN_MS: 400, // random dwell before clicking Next so page loads are not machine-paced
+    AUTO_ADVANCE_DWELL_MIN_MS: 400, // random dwell before clicking Next so page loads are not machine-paced (fallback when no delay is saved)
     AUTO_ADVANCE_DWELL_MAX_MS: 1200,
+    AUTO_ADVANCE_DELAY_MIN_SECONDS: 0, // settings range for the pre-advance wait; 0 = click Next immediately
+    AUTO_ADVANCE_DELAY_MAX_SECONDS: 10,
+    AUTO_ADVANCE_DELAY_DEFAULT_SECONDS: 0.8,
     AUTO_ADVANCE_STREAK_TTL: 2 * 60 * 1000, // a streak older than this is a new browsing run
     INITIAL_SYNC_MAX_WAIT: 5000, // render the grid from the local cache if the startup sync takes longer
     MAX_CACHE_SIZE: 50000,
@@ -488,6 +492,7 @@
   let hideCachedLoaded = false;
   let autoAdvance = false;
   let autoAdvanceLoaded = false;
+  let autoAdvanceDelaySeconds = null; // memoized; null until first read
   let colorFilter = { ...CONFIG.DEFAULT_COLOR_FILTER };
   let colorFilterLoaded = false;
 
@@ -570,6 +575,39 @@
     autoAdvanceLoaded = true;
     autoAdvance = getStorage(CONFIG.AUTO_ADVANCE_KEY, false);
     callback(autoAdvance);
+  }
+
+  // User-set wait (seconds) before auto-advance clicks Next. Stored values
+  // are clamped to the settings range; anything unusable falls back to the
+  // default so a corrupt setting can never stall or rush navigation.
+  function normalizeAutoAdvanceDelaySeconds(value) {
+    const parsed = typeof value === 'number' ? value : parseFloat(value);
+    if (!Number.isFinite(parsed)) return CONFIG.AUTO_ADVANCE_DELAY_DEFAULT_SECONDS;
+    return Math.min(
+      CONFIG.AUTO_ADVANCE_DELAY_MAX_SECONDS,
+      Math.max(CONFIG.AUTO_ADVANCE_DELAY_MIN_SECONDS, parsed)
+    );
+  }
+
+  function getAutoAdvanceDelaySeconds() {
+    if (autoAdvanceDelaySeconds === null) {
+      autoAdvanceDelaySeconds = normalizeAutoAdvanceDelaySeconds(
+        getStorage(CONFIG.AUTO_ADVANCE_DELAY_KEY, CONFIG.AUTO_ADVANCE_DELAY_DEFAULT_SECONDS)
+      );
+    }
+    return autoAdvanceDelaySeconds;
+  }
+
+  // Pre-click wait for auto-advance. A saved delay runs exact (0 = the
+  // legacy random dwell); random01 is injected so tests are deterministic.
+  function autoAdvanceDwellMs(delaySeconds, random01) {
+    const delay = normalizeAutoAdvanceDelaySeconds(delaySeconds);
+    const r = typeof random01 === 'number' && Number.isFinite(random01)
+      ? Math.min(1, Math.max(0, random01))
+      : Math.random();
+    if (delay > 0) return delay * 1000;
+    return CONFIG.AUTO_ADVANCE_DWELL_MIN_MS
+      + r * (CONFIG.AUTO_ADVANCE_DWELL_MAX_MS - CONFIG.AUTO_ADVANCE_DWELL_MIN_MS);
   }
 
   function getColorFilter(callback) {
@@ -2034,8 +2072,7 @@
       }
 
       autoAdvanceNavigating = true;
-      const dwell = CONFIG.AUTO_ADVANCE_DWELL_MIN_MS
-        + Math.random() * (CONFIG.AUTO_ADVANCE_DWELL_MAX_MS - CONFIG.AUTO_ADVANCE_DWELL_MIN_MS);
+      const dwell = autoAdvanceDwellMs(getAutoAdvanceDelaySeconds());
       setTimeout(() => {
         // The page can change during the dwell (a filter toggle, the
         // setting being switched off, Vine Tools opening) — check again.
@@ -5560,6 +5597,7 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
       cachedThresholds = thresholds;
 
       const autoAdvanceEnabled = getStorage(CONFIG.AUTO_ADVANCE_KEY, false);
+      const autoAdvanceDelaySeconds = getStorage(CONFIG.AUTO_ADVANCE_DELAY_KEY, null);
       const savedSearches = getStorage(CONFIG.SAVED_SEARCHES_KEY, []);
       const syncSession = getStoredSyncSession();
       const syncConfigured = isSupabaseSyncConfigured();
@@ -5622,6 +5660,16 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
           </label>
           <div style="font-size: 12px; color: var(--vine-fg-muted); margin-top: 4px; margin-left: 26px;">
             Automatically go to the next page when all items on the current page are hidden
+          </div>
+          <div style="margin-top: 8px; margin-left: 26px; display: flex; align-items: center; gap: 8px;">
+            <label for="vine-auto-advance-delay" style="font-size: 13px; color: var(--vine-fg);">Delay before advancing (seconds):</label>
+            <input type="number" id="vine-auto-advance-delay" min="0" max="10" step="0.1"
+              value="${autoAdvanceDelaySeconds === null ? '' : autoAdvanceDelaySeconds}"
+              placeholder="0.8"
+              style="width: 90px; padding: 6px; border: 1px solid var(--vine-border); border-radius: 6px; font-size: 14px;">
+          </div>
+          <div style="font-size: 12px; color: var(--vine-fg-muted); margin-top: 4px; margin-left: 26px;">
+            0 = random 0.4-1.2s (default feel). Lower is faster; 10 = slowest.
           </div>
         </div>
 
@@ -5901,6 +5949,7 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
       const redMaxInput = dialog.querySelector('#vine-red-max');
 
       const autoAdvanceCheckbox = dialog.querySelector('#vine-auto-advance');
+      const autoAdvanceDelayInput = dialog.querySelector('#vine-auto-advance-delay');
       const infiniteScrollCheckbox = dialog.querySelector('#vine-infinite-scroll');
       const externalLinksCheckbox = dialog.querySelector('#vine-external-links');
       const openaiKeyInput = dialog.querySelector('#vine-openai-key');
@@ -6083,6 +6132,19 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
           return;
         }
 
+        const delayText = autoAdvanceDelayInput.value.trim();
+        let delaySeconds = null;
+        if (delayText) {
+          const parsedDelay = Number(delayText);
+          if (!Number.isFinite(parsedDelay)
+            || parsedDelay < CONFIG.AUTO_ADVANCE_DELAY_MIN_SECONDS
+            || parsedDelay > CONFIG.AUTO_ADVANCE_DELAY_MAX_SECONDS) {
+            showStatus(`Auto-advance delay must be between ${CONFIG.AUTO_ADVANCE_DELAY_MIN_SECONDS} and ${CONFIG.AUTO_ADVANCE_DELAY_MAX_SECONDS} seconds (blank = default)`, true);
+            return;
+          }
+          delaySeconds = parsedDelay;
+        }
+
         const newThresholds = {
           GREEN_MIN: greenMin,
           YELLOW_MIN: yellowMin,
@@ -6091,6 +6153,13 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
 
         setStorage(CONFIG.THRESHOLDS_KEY, newThresholds);
         setStorage(CONFIG.AUTO_ADVANCE_KEY, autoAdvanceCheckbox.checked);
+        if (delaySeconds === null || delaySeconds === 0) {
+          deleteStorage(CONFIG.AUTO_ADVANCE_DELAY_KEY);
+          autoAdvanceDelaySeconds = CONFIG.AUTO_ADVANCE_DELAY_DEFAULT_SECONDS;
+        } else {
+          setStorage(CONFIG.AUTO_ADVANCE_DELAY_KEY, delaySeconds);
+          autoAdvanceDelaySeconds = delaySeconds;
+        }
         setStorage(CONFIG.EXTERNAL_LINKS_KEY, externalLinksCheckbox.checked);
         externalLinksEnabled = externalLinksCheckbox.checked;
         externalLinksLoaded = true;
