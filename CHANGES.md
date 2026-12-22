@@ -1,5 +1,9 @@
 # Amazon Vine Price Display - Change Log
 
+## Version 1.53.20 - Floating Page Sync Dot
+
+- **Change**: The page sync dot now floats in the bottom-right corner of the viewport, so it stays visible while scrolling instead of disappearing with the toolbar. When the Amazon-throttle banner is showing, the dot shifts up above it.
+
 ## Version 1.53.19 - Page Sync Dot
 
 - **Feature**: A small dot in the Vine toolbar shows page sync state at a glance. Green means every visible item on the page has finished loading and this page's cache writes are confirmed in Supabase. Red while items are still loading, while the upload is unconfirmed, after a sync failure, or when Cloud Sync is not connected. Hover for details.

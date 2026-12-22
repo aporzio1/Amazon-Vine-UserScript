@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Amazon Vine Price Display
 // @namespace    http://tampermonkey.net/
-// @version      1.53.19
+// @version      1.53.20
 // @description  Displays product prices on Amazon Vine items with color-coded indicators and caching
 // @author       Andrew Porzio
 // @updateURL    https://raw.githubusercontent.com/aporzio1/Amazon-Vine-UserScript/main/amazon-vine-price-display.user.js
@@ -1029,11 +1029,13 @@
       (document.body || document.documentElement).appendChild(el);
     }
     el.textContent = `Vine price fetches paused — Amazon throttling (resumes in ~${Math.max(1, Math.round((until - Date.now()) / 1000))}s)`;
+    updatePageSyncDot();
   }
 
   function removeThrottleIndicator() {
     const el = document.getElementById('vine-throttle-indicator');
     if (el) el.remove();
+    updatePageSyncDot();
   }
 
   // Robot-check/captcha interstitials are small pages (real product pages run
@@ -2607,7 +2609,6 @@
     });
     filterContainer.appendChild(sortBtn);
 
-    createPageSyncDot(filterContainer);
     filterWrapper.appendChild(filterContainer);
     updatePageSyncDot();
 
@@ -4315,13 +4316,17 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
                 ? 'Page still loading visible items'
                 : `Waiting for Cloud Sync (${state.pendingVisibleCount} visible item${state.pendingVisibleCount === 1 ? '' : 's'} unconfirmed)`;
         el.setAttribute('aria-label', el.title);
+        positionPageSyncDot();
       } catch (e) { /* decorative; never break features */ }
     };
     if (typeof requestAnimationFrame === 'function') requestAnimationFrame(apply);
     else apply();
   }
 
-  function createPageSyncDot(container) {
+  // Fixed bottom-right so the dot stays visible while scrolling. The
+  // throttle banner (bottom:16px, right:16px) stacks above it when both
+  // show: the dot shifts up instead of hiding underneath.
+  function createPageSyncDot() {
     try {
       if (document.getElementById('vine-sync-dot')) return;
       const dot = document.createElement('span');
@@ -4329,9 +4334,18 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
       dot.className = 'vine-sync-dot unsynced';
       dot.title = 'Page sync: checking';
       dot.setAttribute('role', 'status');
-      container.appendChild(dot);
+      dot.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:99999;';
+      (document.body || document.documentElement).appendChild(dot);
       updatePageSyncDot();
     } catch (e) { /* decorative */ }
+  }
+
+  function positionPageSyncDot() {
+    const dot = document.getElementById('vine-sync-dot');
+    if (!dot) return;
+    const throttleEl = document.getElementById('vine-throttle-indicator');
+    const throttled = !!(throttleEl && throttleEl.isConnected);
+    dot.style.bottom = throttled ? '64px' : '16px';
   }
 
   function queueCacheSync() {
@@ -7091,10 +7105,11 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
     .vine-gold-pill-link.risk { color: var(--vine-danger); border-color: var(--vine-danger); background: var(--vine-danger-bg); }
     .vine-gold-pill-link.unknown { color: var(--vine-fg-muted); }
     .vine-sync-dot {
-      width: 10px; height: 10px; border-radius: 50%; flex: none;
+      width: 14px; height: 14px; border-radius: 50%; flex: none;
       display: inline-block; vertical-align: middle;
       border: 1px solid rgba(0, 0, 0, 0.25);
       background: #ef4444;
+      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
     }
     .vine-sync-dot.synced { background: #22c55e; }
     .vine-sync-dot.unsynced { background: #ef4444; }
@@ -7440,6 +7455,7 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
       // processing directly (loadNextPageInline calls processVineItems).
       createSettingsUI();
       createGoldPill();
+      createPageSyncDot();
       updatePageSyncDot();
       // Gold snapshot: parse locally when already on Account; otherwise a
       // throttled background refresh (6h TTL). Never blocks the grid.
