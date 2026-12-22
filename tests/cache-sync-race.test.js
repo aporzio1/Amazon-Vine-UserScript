@@ -115,7 +115,7 @@ function loadUserscriptHarness({ initialRemote = {}, onRequest = null, extraStor
 
   const source = fs.readFileSync(SCRIPT_PATH, 'utf8').replace(
     /\n\}\)\(\);\s*$/,
-    '\n;globalThis.__vineTestHooks = { gmFetch, isTileAdvanceSafe, getPageSyncState, isPageSyncCompleteState, readAutoAdvanceStreak, writeAutoAdvanceStreak, getCacheAsync, setCache, setCachedPrice, markItemSeen, mergeCacheEntries, flushCacheUpdates, syncCacheWithSupabase, hasSavedSearchAlertMonitor: typeof startSavedSearchMonitor === \'function\' };\n})();'
+    '\n;const __testTiles = new Map();\nfunction registerTestTile(asin, opts) { opts = opts || {}; const item = { isConnected: true }; __testTiles.set(asin, item); const st = tileState(item); st.asin = asin; st.hidden = !!opts.hidden; st.isCached = !!opts.isCached; st.noPrice = !!opts.noPrice; tileRegistry.push(item); return item; }\nfunction setTestTileHidden(asin, hidden) { const item = __testTiles.get(asin); if (item) tileState(item).hidden = hidden; }\n;globalThis.__vineTestHooks = { gmFetch, isTileAdvanceSafe, getPageSyncState, isPageSyncCompleteState, registerTestTile, setTestTileHidden, readAutoAdvanceStreak, writeAutoAdvanceStreak, getCacheAsync, setCache, setCachedPrice, markItemSeen, mergeCacheEntries, flushCacheUpdates, syncCacheWithSupabase, hasSavedSearchAlertMonitor: typeof startSavedSearchMonitor === \'function\' };\n})();'
   );
   vm.runInNewContext(source, context, { filename: SCRIPT_PATH });
   return {
@@ -336,6 +336,7 @@ test('page sync dot: red while visible writes are unconfirmed, green after uploa
   // the pending-write gates below, which is what the dot keys off.)
   assert.equal(hooks.getPageSyncState().complete, true);
 
+  hooks.registerTestTile('B000DOT0001', { hidden: false, isCached: true });
   hooks.setCache({ B000DOT0001: { price: 10, isSeen: false, timestamp: Date.now() } });
   hooks.markItemSeen('B000DOT0001');
   const pending = hooks.getPageSyncState();
@@ -358,6 +359,38 @@ test('page sync dot: red while visible writes are unconfirmed, green after uploa
   const done = hooks.getPageSyncState();
   assert.equal(done.complete, true, 'green once the upload is confirmed');
   assert.equal(hooks.isPageSyncCompleteState(done), true);
+});
+
+test('page sync dot: pending writes with no visible tile do not block green', async () => {
+  const harness = loadUserscriptHarness();
+  const hooks = harness.context.__vineTestHooks;
+  // Tile exists but is filtered out (hidden): its pending write must not
+  // keep the dot red. This is the fully-filtered page case.
+  hooks.registerTestTile('B000FILTER1', { hidden: true, isCached: true });
+  hooks.setCache({ B000FILTER1: { price: 10, isSeen: false, timestamp: Date.now() } });
+  hooks.markItemSeen('B000FILTER1');
+  assert.equal(hooks.getPageSyncState().complete, true,
+    'unconfirmed writes for hidden items must not block green');
+
+  // Same ASIN visible again: now the unconfirmed write does block.
+  hooks.setTestTileHidden('B000FILTER1', false);
+  assert.equal(hooks.getPageSyncState().complete, false,
+    'visible tile with unconfirmed write keeps dot red');
+  hooks.setTestTileHidden('B000FILTER1', true);
+  assert.equal(hooks.getPageSyncState().complete, true);
+
+  // The write still uploads and confirms normally afterwards.
+  hooks.flushCacheUpdates(false);
+  const sync = hooks.syncCacheWithSupabase();
+  sync.catch(() => { });
+  await within(harness.firstGetStarted, 500, harness.events);
+  harness.context.releaseFirstGet();
+  await within(harness.firstReplaceStarted, 500, harness.events);
+  harness.context.releaseFirstReplace();
+  await within(sync, 500, harness.events);
+  assert.equal(hooks.getPageSyncState().complete, true);
+  const local = await hooks.getCacheAsync();
+  assert.equal(local.B000FILTER1.isSeen, true, 'filtered write still confirmed in cache');
 });
 
 test('page sync dot: red without Cloud Sync, red again after a failed sync', async () => {

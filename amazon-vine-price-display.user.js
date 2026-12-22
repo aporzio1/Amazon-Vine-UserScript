@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Amazon Vine Price Display
 // @namespace    http://tampermonkey.net/
-// @version      1.53.20
+// @version      1.53.21
 // @description  Displays product prices on Amazon Vine items with color-coded indicators and caching
 // @author       Andrew Porzio
 // @updateURL    https://raw.githubusercontent.com/aporzio1/Amazon-Vine-UserScript/main/amazon-vine-price-display.user.js
@@ -4273,17 +4273,30 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
       if (!s || s.hidden) return;
       tileStatesList.push(s);
     });
+    const visibleAsins = new Set(tileStatesList.map((s) => s.asin).filter(Boolean));
     const visibleUnfinished = tileStatesList.some((s) => !s.isCached && !s.noPrice);
     const pendingVisible = [...pendingVisibleSyncs.entries()]
       .filter(([asin, marker]) => marker.generation > lastSyncedCacheGeneration
-        && tileStatesList.some((s) => s.asin === asin))
+        && visibleAsins.has(asin))
       .map(([asin]) => asin);
+    const pendingVisibleSeen = [...pendingSeenUpdates.entries()]
+      .filter(([asin, marker]) => marker.generation > lastSyncedCacheGeneration
+        && visibleAsins.has(asin) && pendingVisibleSyncs.has(asin))
+      .map(([asin]) => asin);
+    const pendingVisibleFlush = [...pendingCacheUpdates.keys()]
+      .filter((asin) => visibleAsins.has(asin) && pendingVisibleSyncs.has(asin));
+    const pendingVisibleConfirmations = [...pendingCacheConfirmations.keys()]
+      .filter((asin) => visibleAsins.has(asin));
+    // Visible-only: pending writes for hidden/filtered tiles, or writes
+    // with no tile on this page at all, must not keep the dot red. A
+    // fully filtered page has no visible tiles, so once its own upload
+    // lands (generation covered) the dot goes green.
     const complete = hasCloud
       && !visibleUnfinished
       && pendingVisible.length === 0
-      && pendingCacheUpdates.size === 0
-      && pendingSeenUpdates.size === 0
-      && pendingCacheConfirmations.size === 0
+      && pendingVisibleSeen.length === 0
+      && pendingVisibleFlush.length === 0
+      && pendingVisibleConfirmations.length === 0
       && !lastCacheSyncError;
     return {
       complete,
@@ -4314,7 +4327,7 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
               ? `Page sync failed: ${state.error.message || state.error}`
               : state.visibleUnfinished
                 ? 'Page still loading visible items'
-                : `Waiting for Cloud Sync (${state.pendingVisibleCount} visible item${state.pendingVisibleCount === 1 ? '' : 's'} unconfirmed)`;
+                : `Waiting for Cloud Sync (${state.pendingVisibleCount} visible item${state.pendingVisibleCount === 1 ? '' : 's'} unconfirmed; filtered-out items do not block this)`;
         el.setAttribute('aria-label', el.title);
         positionPageSyncDot();
       } catch (e) { /* decorative; never break features */ }

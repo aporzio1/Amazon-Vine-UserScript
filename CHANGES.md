@@ -1,5 +1,9 @@
 # Amazon Vine Price Display - Change Log
 
+## Version 1.53.21 - Sync Dot Ignores Filtered-Out Items
+
+- **Fix**: The floating page sync dot no longer stays red on a page where everything is filtered out. It now keys only off visible items: pending writes for hidden items do not block green, and a fully filtered page turns green once its own upload lands.
+
 ## Version 1.53.20 - Floating Page Sync Dot
 
 - **Change**: The page sync dot now floats in the bottom-right corner of the viewport, so it stays visible while scrolling instead of disappearing with the toolbar. When the Amazon-throttle banner is showing, the dot shifts up above it.
