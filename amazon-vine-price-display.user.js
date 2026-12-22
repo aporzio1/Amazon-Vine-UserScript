@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Amazon Vine Price Display
 // @namespace    http://tampermonkey.net/
-// @version      1.53.18
+// @version      1.53.19
 // @description  Displays product prices on Amazon Vine items with color-coded indicators and caching
 // @author       Andrew Porzio
 // @updateURL    https://raw.githubusercontent.com/aporzio1/Amazon-Vine-UserScript/main/amazon-vine-price-display.user.js
@@ -318,6 +318,10 @@
                     if (entry && entry.timestamp === marker.timestamp) {
                       confirmed[asin] = { ...entry, isSeen: true };
                       pendingSeenUpdates.delete(asin);
+                      const vis = pendingVisibleSyncs.get(asin);
+                      if (vis && vis.timestamp === marker.timestamp) {
+                        pendingVisibleSyncs.delete(asin);
+                      }
                       const confirmation = pendingCacheConfirmations.get(asin);
                       if (confirmation && confirmation.timestamp === marker.timestamp) {
                         pendingCacheConfirmations.delete(asin);
@@ -328,6 +332,7 @@
                   setCache(confirmed);
                   // Drop the persisted markers for entries just confirmed.
                   persistPendingSeen();
+                  updatePageSyncDot();
                 });
               }
             }
@@ -496,6 +501,15 @@
   // avoid confirming a newer local observation from an older request.
   const pendingSeenUpdates = new Map();
   const pendingCacheConfirmations = new Map();
+  // Page-completion tracking for the sync dot. pendingCacheConfirmations
+  // covers tiles with a manually-wired onConfirmed callback, but visible
+  // tiles whose seen mark is only flushed later (e.g. by applyColorFilter)
+  // would never get one, so every gated write also records its ASIN here.
+  // Entries clear when the cloud ack for the same timestamp lands, or when
+  // the write is flushed while another sync is already in flight (the
+  // re-queued sync carries it, just like a pending seen marker).
+  const pendingVisibleSyncs = new Map(); // asin -> { timestamp, generation }
+  let lastCacheSyncError = null;
   // Pending seen markers are also persisted (asin -> timestamp) so a reload
   // or tab close before the cloud ack cannot lose the seen flag forever.
   // Loaded lazily on first flush; entries whose cache timestamp moved on are
@@ -755,6 +769,7 @@
     persistPendingSeen();
     setCache(base);
     if (scheduleSync) queueCacheSync();
+    updatePageSyncDot();
   }
 
   function markItemSeen(asin) {
@@ -778,9 +793,12 @@
           timestamp: currentTimestamp,
           generation: cacheWriteGeneration
         });
+        pendingVisibleSyncs.set(asin, { timestamp: currentTimestamp, generation: cacheWriteGeneration });
       } else {
         pendingSeenUpdates.delete(asin);
+        pendingVisibleSyncs.delete(asin);
       }
+      updatePageSyncDot();
       persistPendingSeen();
       const now = Date.now();
       if (!firstPendingAt) firstPendingAt = now;
@@ -813,10 +831,13 @@
     cacheWriteGeneration++;
     if (gateSeenUntilCloudAck) {
       pendingSeenUpdates.set(asin, { timestamp, generation: cacheWriteGeneration });
+      pendingVisibleSyncs.set(asin, { timestamp, generation: cacheWriteGeneration });
     } else {
       pendingSeenUpdates.delete(asin);
+      pendingVisibleSyncs.delete(asin);
     }
     persistPendingSeen();
+    updatePageSyncDot();
 
     // Debounce the save, but force a flush once the oldest pending update has
     // waited CACHE_FLUSH_MAX_WAIT so a steady price stream can't defer it forever.
@@ -1631,6 +1652,7 @@
         }
 
         scheduleHideRebuild();
+        updatePageSyncDot();
         checkAndAutoAdvance();
       });
     });
@@ -1645,6 +1667,7 @@
         || (s.seen && shouldHideCached)
         || kwState === 'block';
       scheduleHideRebuild();
+      updatePageSyncDot();
       checkAndAutoAdvance();
     });
   }
@@ -1654,6 +1677,7 @@
 
   function flushCacheWhenFetchesIdle() {
     if (activeFetches.size === 0 && pendingCacheUpdates.size > 0) flushCacheUpdates();
+    updatePageSyncDot();
   }
 
   function processBatch(items, isInitialLoad = false) {
@@ -1848,6 +1872,7 @@
                   });
                 }
                 applyColorFilter(item, color);
+                updatePageSyncDot();
                 scheduleSortRefresh();
               });
             } else {
@@ -1864,6 +1889,7 @@
                 attachExternalLinks(badge, asin, getTileTitle(item));
                 attachBadgeToTile(item, badge);
                 applyUnavailableFilter(item);
+                updatePageSyncDot();
               } else if (isPreReleaseItem(item)) {
                 applyColorFilter(item, 'gray');
               }
@@ -2581,7 +2607,9 @@
     });
     filterContainer.appendChild(sortBtn);
 
+    createPageSyncDot(filterContainer);
     filterWrapper.appendChild(filterContainer);
+    updatePageSyncDot();
 
     // Injection logic
     if (isToolbarInjection) {
@@ -4221,9 +4249,95 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
   // brand-new items hide themselves seconds after they appeared. Cross-device
   // seen flags land in the local cache at page load via the revision probe and
   // take effect the next time tiles are processed, which is the correct point.
+  // A gated write counts as synced once a successful cache upload covers
+  // its generation. Writes flushed while this sync is in flight stay
+  // pending in `pendingVisibleSyncs` until the re-queued follow-up lands.
+  let lastSyncedCacheGeneration = -1;
+  let cacheSyncInFlight = false;
+
+  function isPageSyncCompleteState(state) {
+    return state.complete;
+  }
+
+  // Drives the header dot: green only when every visible tile has finished
+  // and this page's cache writes are confirmed in Supabase. Red while any
+  // visible tile is still pending, while a sync failed, or on devices
+  // without Cloud Sync (nothing to confirm against).
+  function getPageSyncState() {
+    const hasCloud = isSupabaseSyncConfigured() && Boolean(getStoredSyncSession());
+    const tileStatesList = [];
+    tileRegistry.forEach((item) => {
+      if (!item.isConnected) return;
+      const s = tileStates.get(item);
+      if (!s || s.hidden) return;
+      tileStatesList.push(s);
+    });
+    const visibleUnfinished = tileStatesList.some((s) => !s.isCached && !s.noPrice);
+    const pendingVisible = [...pendingVisibleSyncs.entries()]
+      .filter(([asin, marker]) => marker.generation > lastSyncedCacheGeneration
+        && tileStatesList.some((s) => s.asin === asin))
+      .map(([asin]) => asin);
+    const complete = hasCloud
+      && !visibleUnfinished
+      && pendingVisible.length === 0
+      && pendingCacheUpdates.size === 0
+      && pendingSeenUpdates.size === 0
+      && pendingCacheConfirmations.size === 0
+      && !lastCacheSyncError;
+    return {
+      complete,
+      hasCloud,
+      visibleUnfinished,
+      pendingVisibleCount: pendingVisible.length,
+      error: lastCacheSyncError
+    };
+  }
+
+  let syncDotUpdateQueued = false;
+  function updatePageSyncDot() {
+    if (syncDotUpdateQueued) return;
+    syncDotUpdateQueued = true;
+    const apply = () => {
+      syncDotUpdateQueued = false;
+      try {
+        const el = document.getElementById('vine-sync-dot');
+        if (!el) return;
+        const state = getPageSyncState();
+        const ok = isPageSyncCompleteState(state);
+        el.className = 'vine-sync-dot' + (ok ? ' synced' : ' unsynced');
+        el.title = !state.hasCloud
+          ? 'Page sync: Cloud Sync is not connected on this device'
+          : ok
+            ? 'Page synced to Cloud Sync'
+            : state.error
+              ? `Page sync failed: ${state.error.message || state.error}`
+              : state.visibleUnfinished
+                ? 'Page still loading visible items'
+                : `Waiting for Cloud Sync (${state.pendingVisibleCount} visible item${state.pendingVisibleCount === 1 ? '' : 's'} unconfirmed)`;
+        el.setAttribute('aria-label', el.title);
+      } catch (e) { /* decorative; never break features */ }
+    };
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(apply);
+    else apply();
+  }
+
+  function createPageSyncDot(container) {
+    try {
+      if (document.getElementById('vine-sync-dot')) return;
+      const dot = document.createElement('span');
+      dot.id = 'vine-sync-dot';
+      dot.className = 'vine-sync-dot unsynced';
+      dot.title = 'Page sync: checking';
+      dot.setAttribute('role', 'status');
+      container.appendChild(dot);
+      updatePageSyncDot();
+    } catch (e) { /* decorative */ }
+  }
+
   function queueCacheSync() {
     if (!isSupabaseSyncConfigured() || !getStoredSyncSession()) return;
     cacheSyncRequested = true;
+    updatePageSyncDot();
     if (cacheSyncPromise || cacheSyncTimer) return;
 
     cacheSyncTimer = setTimeout(() => {
@@ -4235,6 +4349,9 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
   }
 
   async function syncCacheWithSupabaseNow({ onRemoteMerged } = {}) {
+    cacheSyncInFlight = true;
+    updatePageSyncDot();
+    try {
     // Include writes that were queued before sync began without creating a
     // second upload. Writes arriving later are detected by the generation.
     flushCacheUpdates(false);
@@ -4269,7 +4386,29 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
     if (typeof result.revision === 'number') {
       setStorage(CONFIG.CACHE_SYNC_REVISION_KEY, result.revision);
     }
+    lastCacheSyncError = null;
+    lastSyncedCacheGeneration = syncStartGeneration;
+    // Markers covered by this upload are confirmed. The ack path clears
+    // markers it promoted; clear any remnants at or below this generation
+    // (e.g. a write superseded by a newer timestamp) so the dot does not
+    // wait on them. Anything newer stays pending until its upload lands.
+    pendingVisibleSyncs.forEach((marker, asin) => {
+      if (marker.generation <= lastSyncedCacheGeneration) pendingVisibleSyncs.delete(asin);
+    });
+    pendingSeenUpdates.forEach((marker, asin) => {
+      if (marker.generation <= lastSyncedCacheGeneration) pendingSeenUpdates.delete(asin);
+    });
+    if (pendingSeenUpdates.size === 0) persistPendingSeen();
+    updatePageSyncDot();
     return result;
+    } catch (error) {
+      lastCacheSyncError = error;
+      updatePageSyncDot();
+      throw error;
+    } finally {
+      cacheSyncInFlight = false;
+      updatePageSyncDot();
+    }
   }
 
   // `options.onRemoteMerged` only applies when this call starts the sync; a
@@ -6951,6 +7090,14 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
     .vine-gold-pill-link.ok { color: var(--vine-success-fg); border-color: var(--vine-success-fg); background: var(--vine-success-bg); }
     .vine-gold-pill-link.risk { color: var(--vine-danger); border-color: var(--vine-danger); background: var(--vine-danger-bg); }
     .vine-gold-pill-link.unknown { color: var(--vine-fg-muted); }
+    .vine-sync-dot {
+      width: 10px; height: 10px; border-radius: 50%; flex: none;
+      display: inline-block; vertical-align: middle;
+      border: 1px solid rgba(0, 0, 0, 0.25);
+      background: #ef4444;
+    }
+    .vine-sync-dot.synced { background: #22c55e; }
+    .vine-sync-dot.unsynced { background: #ef4444; }
 
     .vine-review-panel {
       margin: 20px 0;
@@ -7293,6 +7440,7 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
       // processing directly (loadNextPageInline calls processVineItems).
       createSettingsUI();
       createGoldPill();
+      updatePageSyncDot();
       // Gold snapshot: parse locally when already on Account; otherwise a
       // throttled background refresh (6h TTL). Never blocks the grid.
       try {
