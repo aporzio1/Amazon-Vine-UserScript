@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Amazon Vine Price Display
 // @namespace    http://tampermonkey.net/
-// @version      1.53.17
+// @version      1.53.18
 // @description  Displays product prices on Amazon Vine items with color-coded indicators and caching
 // @author       Andrew Porzio
 // @updateURL    https://raw.githubusercontent.com/aporzio1/Amazon-Vine-UserScript/main/amazon-vine-price-display.user.js
@@ -70,6 +70,7 @@
     LAST_ACTIVE_TAB_KEY: 'vine_last_active_tab',
     GOLD_STATUS_KEY: 'vine_gold_status_snapshot',
     GOLD_STATUS_UPDATED_KEY: 'vine_gold_status_updated_at',
+    PENDING_SEEN_KEY: 'vine_pending_seen',
     CACHE_DURATION: 7 * 24 * 60 * 60 * 1000, // 7 days
     NEGATIVE_CACHE_DURATION: 12 * 60 * 60 * 1000, // retry "no price" lookups after 12 hours
     APPROX_PRICE_TTL: 6 * 60 * 60 * 1000, // serve ~approx (parent/wrong-variant) prices from cache this long
@@ -325,6 +326,8 @@
                     }
                   });
                   setCache(confirmed);
+                  // Drop the persisted markers for entries just confirmed.
+                  persistPendingSeen();
                 });
               }
             }
@@ -493,6 +496,35 @@
   // avoid confirming a newer local observation from an older request.
   const pendingSeenUpdates = new Map();
   const pendingCacheConfirmations = new Map();
+  // Pending seen markers are also persisted (asin -> timestamp) so a reload
+  // or tab close before the cloud ack cannot lose the seen flag forever.
+  // Loaded lazily on first flush; entries whose cache timestamp moved on are
+  // stale and dropped.
+  let pendingSeenLoaded = false;
+  function persistPendingSeen() {
+    const obj = {};
+    pendingSeenUpdates.forEach((marker, asin) => { obj[asin] = marker.timestamp; });
+    try { setStorage(CONFIG.PENDING_SEEN_KEY, obj); } catch (e) { /* storage unavailable */ }
+  }
+  function loadPersistedPendingSeen(cache) {
+    if (pendingSeenLoaded) return;
+    pendingSeenLoaded = true;
+    let stored = null;
+    try { stored = getStorage(CONFIG.PENDING_SEEN_KEY, null); } catch (e) { /* ignore */ }
+    if (!stored || typeof stored !== 'object') return;
+    let changed = false;
+    Object.entries(stored).forEach(([asin, timestamp]) => {
+      const entry = cache && cache[asin];
+      if (typeof timestamp === 'number' && entry && entry.timestamp === timestamp && entry.isSeen !== true) {
+        if (!pendingSeenUpdates.has(asin)) {
+          pendingSeenUpdates.set(asin, { timestamp, generation: cacheWriteGeneration });
+        }
+      } else {
+        changed = true;
+      }
+    });
+    if (pendingSeenUpdates.size > 0 || changed) persistPendingSeen();
+  }
   let cacheSyncPromise = null;
   let cacheSyncRequested = false;
   let cacheSyncTimer = null;
@@ -690,7 +722,9 @@
   function flushCacheUpdates(scheduleSync = true) {
     if (cacheUpdateTimeout) { clearTimeout(cacheUpdateTimeout); cacheUpdateTimeout = null; }
     firstPendingAt = 0;
-    if (pendingCacheUpdates.size === 0) return;
+    // A reload can leave only a persisted seen marker behind (no in-memory
+    // pending updates). Flush anyway so the marker is restored and uploaded.
+    if (pendingCacheUpdates.size === 0 && !getStorage(CONFIG.PENDING_SEEN_KEY, null)) return;
 
     // Re-read the latest blob from storage and fold pending updates into THAT,
     // so a concurrent tab's newly cached prices aren't clobbered. Fall back to
@@ -702,6 +736,23 @@
       : (memoryCache && typeof memoryCache === 'object' && !Array.isArray(memoryCache) ? memoryCache : {});
     pendingCacheUpdates.forEach((value, key) => { base[key] = value; });
     pendingCacheUpdates.clear();
+    // Restore any seen markers persisted by a previous page so this upload
+    // still carries them, then drop markers whose cache entry moved on.
+    loadPersistedPendingSeen(base);
+    // A restored marker means this device already showed the item but the
+    // cloud ack never landed. Re-adopt it as a pending update so the upload
+    // below still carries isSeen: true in its payload.
+    pendingSeenUpdates.forEach((marker, asin) => {
+      const entry = base[asin];
+      if (!entry || entry.timestamp !== marker.timestamp || entry.isSeen === true) {
+        pendingSeenUpdates.delete(asin);
+      } else if (!pendingCacheUpdates.has(asin)) {
+        pendingCacheUpdates.set(asin, { ...entry });
+      }
+    });
+    pendingCacheUpdates.forEach((value, key) => { base[key] = value; });
+    pendingCacheUpdates.clear();
+    persistPendingSeen();
     setCache(base);
     if (scheduleSync) queueCacheSync();
   }
@@ -730,6 +781,7 @@
       } else {
         pendingSeenUpdates.delete(asin);
       }
+      persistPendingSeen();
       const now = Date.now();
       if (!firstPendingAt) firstPendingAt = now;
       if (cacheUpdateTimeout) clearTimeout(cacheUpdateTimeout);
@@ -764,6 +816,7 @@
     } else {
       pendingSeenUpdates.delete(asin);
     }
+    persistPendingSeen();
 
     // Debounce the save, but force a flush once the oldest pending update has
     // waited CACHE_FLUSH_MAX_WAIT so a steady price stream can't defer it forever.
@@ -4148,7 +4201,12 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
       const remoteTimestamp = mergedCache[asin] && typeof mergedCache[asin].timestamp === 'number'
         ? mergedCache[asin].timestamp
         : 0;
-      if (!mergedCache[asin] || localTimestamp > remoteTimestamp) mergedCache[asin] = entry;
+      // Equal timestamps: a confirmed seen flag beats an unconfirmed one, so
+      // the cloud-ack promotion can never be clobbered by a stale copy.
+      const tiePrefersLocal = localTimestamp === remoteTimestamp
+        && entry.isSeen === true
+        && mergedCache[asin] && mergedCache[asin].isSeen !== true;
+      if (!mergedCache[asin] || localTimestamp > remoteTimestamp || tiePrefersLocal) mergedCache[asin] = entry;
     }
 
     return mergedCache;
@@ -7289,7 +7347,17 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
     init();
   }
 
-  window.addEventListener('beforeunload', () => {
-    if (pendingCacheUpdates.size > 0) flushCacheUpdates();
+  // Flush on every signal that the page is about to be backgrounded,
+  // navigated, or reloaded, so seen markers reach storage (and start the
+  // cloud upload) instead of dying with the page. A tab switch only hides
+  // the page, which is exactly the case users hit by clicking away.
+  const flushPendingOnLeave = () => {
+    if (pendingCacheUpdates.size > 0 || pendingSeenUpdates.size > 0) flushCacheUpdates();
+  };
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') flushPendingOnLeave();
   });
+  window.addEventListener('pagehide', flushPendingOnLeave);
+  window.addEventListener('blur', flushPendingOnLeave);
+  window.addEventListener('beforeunload', flushPendingOnLeave);
 })();
