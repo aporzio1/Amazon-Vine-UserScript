@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Amazon Vine Price Display
 // @namespace    http://tampermonkey.net/
-// @version      1.53.22
+// @version      1.53.23
 // @description  Displays product prices on Amazon Vine items with color-coded indicators and caching
 // @author       Andrew Porzio
 // @updateURL    https://raw.githubusercontent.com/aporzio1/Amazon-Vine-UserScript/main/amazon-vine-price-display.user.js
@@ -38,6 +38,7 @@
     HIDE_CACHED_KEY: 'vine_hide_cached',
     AUTO_ADVANCE_KEY: 'vine_auto_advance',
     AUTO_ADVANCE_DELAY_KEY: 'vine_auto_advance_delay_seconds',
+    PAGE_SYNC_DOT_MODE_KEY: 'vine_page_sync_dot_mode', // 'corner' (default) | 'cursor'
     SAVED_SEARCHES_KEY: 'vine_saved_searches',
     SAVED_SEARCHES_TIMESTAMP_KEY: 'vine_saved_searches_timestamp',
     KEYWORD_LISTS_KEY: 'vine_keyword_lists',
@@ -4366,11 +4367,85 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
                 ? 'Page still loading visible items'
                 : `Waiting for Cloud Sync (${state.pendingVisibleCount} visible item${state.pendingVisibleCount === 1 ? '' : 's'} unconfirmed; filtered-out items do not block this)`;
         el.setAttribute('aria-label', el.title);
-        positionPageSyncDot();
+        applyPageSyncDotMode();
       } catch (e) { /* decorative; never break features */ }
     };
     if (typeof requestAnimationFrame === 'function') requestAnimationFrame(apply);
     else apply();
+  }
+
+  // Dot placement: fixed bottom-right (default), or trailing the cursor on
+  // queue pages (/vine/vine-items?queue=...). Cursor mode parks just right
+  // of the pointer and flips left near the viewport edge so it never clips.
+  let pageSyncDotMode = null; // memoized; null until first read
+  let pageSyncDotPointer = null; // last {clientX, clientY} on queue pages
+  let pageSyncDotListenersAttached = false;
+
+  function normalizePageSyncDotMode(value) {
+    return value === 'cursor' ? 'cursor' : 'corner';
+  }
+
+  function getPageSyncDotMode() {
+    if (pageSyncDotMode === null) {
+      pageSyncDotMode = normalizePageSyncDotMode(getStorage(CONFIG.PAGE_SYNC_DOT_MODE_KEY, 'corner'));
+    }
+    return pageSyncDotMode;
+  }
+
+  function setPageSyncDotMode(mode) {
+    pageSyncDotMode = normalizePageSyncDotMode(mode);
+    setStorage(CONFIG.PAGE_SYNC_DOT_MODE_KEY, pageSyncDotMode);
+  }
+
+  // Queue pages are the /vine/vine-items grid in any of its forms: the
+  // ?queue= tabs and saved searches alike. Cursor mode only applies here.
+  function isPageSyncDotCursorPage() {
+    try {
+      return /\/vine-items(\/|$)/.test(window.location.pathname);
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function effectivePageSyncDotMode() {
+    return getPageSyncDotMode() === 'cursor' && isPageSyncDotCursorPage() ? 'cursor' : 'corner';
+  }
+
+  function pageSyncDotCursorPosition(clientX, clientY, viewportWidth, viewportHeight) {
+    const offsetX = 18;
+    const dotSize = 14;
+    const margin = 8;
+    let x = clientX + offsetX;
+    if (x + dotSize + margin > viewportWidth) x = clientX - offsetX - dotSize;
+    x = Math.max(margin, Math.min(x, Math.max(margin, viewportWidth - dotSize - margin)));
+    const y = Math.max(margin, Math.min(clientY - dotSize / 2, Math.max(margin, viewportHeight - dotSize - margin)));
+    return { x, y };
+  }
+
+  // Raw pointermove handler (also a test hook): remembers the pointer and,
+  // in cursor mode, moves the dot beside it. Never throws into the page.
+  function onPageSyncDotPointerMove(event) {
+    try {
+      if (!event || typeof event.clientX !== 'number' || typeof event.clientY !== 'number') return;
+      pageSyncDotPointer = { clientX: event.clientX, clientY: event.clientY };
+      if (effectivePageSyncDotMode() !== 'cursor') return;
+      const dot = document.getElementById('vine-sync-dot');
+      if (!dot) return;
+      const pos = pageSyncDotCursorPosition(
+        event.clientX, event.clientY,
+        window.innerWidth || 0, window.innerHeight || 0
+      );
+      dot.style.left = `${pos.x}px`;
+      dot.style.top = `${pos.y}px`;
+    } catch (e) { /* decorative */ }
+  }
+
+  function attachPageSyncDotPointerTracking() {
+    if (pageSyncDotListenersAttached) return;
+    pageSyncDotListenersAttached = true;
+    try {
+      window.addEventListener('pointermove', onPageSyncDotPointerMove, { passive: true });
+    } catch (e) { /* decorative */ }
   }
 
   // Fixed bottom-right so the dot stays visible while scrolling. The
@@ -4386,13 +4461,38 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
       dot.setAttribute('role', 'status');
       dot.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:99999;';
       (document.body || document.documentElement).appendChild(dot);
+      attachPageSyncDotPointerTracking();
+      applyPageSyncDotMode();
       updatePageSyncDot();
     } catch (e) { /* decorative */ }
+  }
+
+  function applyPageSyncDotMode() {
+    const dot = document.getElementById('vine-sync-dot');
+    if (!dot) return;
+    if (effectivePageSyncDotMode() === 'cursor') {
+      dot.style.right = 'auto';
+      dot.style.bottom = 'auto';
+      if (pageSyncDotPointer) {
+        const pos = pageSyncDotCursorPosition(
+          pageSyncDotPointer.clientX, pageSyncDotPointer.clientY,
+          window.innerWidth || 0, window.innerHeight || 0
+        );
+        dot.style.left = `${pos.x}px`;
+        dot.style.top = `${pos.y}px`;
+      }
+    } else {
+      dot.style.left = 'auto';
+      dot.style.top = 'auto';
+      dot.style.right = '16px';
+      positionPageSyncDot();
+    }
   }
 
   function positionPageSyncDot() {
     const dot = document.getElementById('vine-sync-dot');
     if (!dot) return;
+    if (effectivePageSyncDotMode() === 'cursor') return; // cursor handler owns placement
     const throttleEl = document.getElementById('vine-throttle-indicator');
     const throttled = !!(throttleEl && throttleEl.isConnected);
     dot.style.bottom = throttled ? '64px' : '16px';
@@ -5598,6 +5698,7 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
 
       const autoAdvanceEnabled = getStorage(CONFIG.AUTO_ADVANCE_KEY, false);
       const autoAdvanceDelaySeconds = getStorage(CONFIG.AUTO_ADVANCE_DELAY_KEY, null);
+      const pageSyncDotMode = getStorage(CONFIG.PAGE_SYNC_DOT_MODE_KEY, 'corner');
       const savedSearches = getStorage(CONFIG.SAVED_SEARCHES_KEY, []);
       const syncSession = getStoredSyncSession();
       const syncConfigured = isSupabaseSyncConfigured();
@@ -5681,6 +5782,23 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
           </label>
           <div style="font-size: 12px; color: var(--vine-fg-muted); margin-top: 4px; margin-left: 26px;">
             Load the next page inline when you near the bottom (replaces auto-advance)
+          </div>
+        </div>
+
+        <div style="margin-bottom: 24px;">
+          <label style="display: block; font-weight: 600; color: var(--vine-fg); margin-bottom: 4px;">Page sync dot position</label>
+          <label style="display: flex; align-items: center; cursor: pointer; margin-left: 26px;">
+            <input type="radio" name="vine-page-sync-dot-mode" value="corner" ${pageSyncDotMode !== 'cursor' ? 'checked' : ''}
+              style="margin-right: 8px;">
+            <span style="color: var(--vine-fg);">Bottom-right corner (always visible)</span>
+          </label>
+          <label style="display: flex; align-items: center; cursor: pointer; margin-left: 26px; margin-top: 4px;">
+            <input type="radio" name="vine-page-sync-dot-mode" value="cursor" ${pageSyncDotMode === 'cursor' ? 'checked' : ''}
+              style="margin-right: 8px;">
+            <span style="color: var(--vine-fg);">Follow cursor on queue pages</span>
+          </label>
+          <div style="font-size: 12px; color: var(--vine-fg-muted); margin-top: 4px; margin-left: 26px;">
+            Cursor mode parks the dot just right of the pointer on vine-items queue pages; everywhere else it stays in the corner.
           </div>
         </div>
 
@@ -5950,6 +6068,7 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
 
       const autoAdvanceCheckbox = dialog.querySelector('#vine-auto-advance');
       const autoAdvanceDelayInput = dialog.querySelector('#vine-auto-advance-delay');
+      const pageSyncDotModeRadios = dialog.querySelectorAll('input[name="vine-page-sync-dot-mode"]');
       const infiniteScrollCheckbox = dialog.querySelector('#vine-infinite-scroll');
       const externalLinksCheckbox = dialog.querySelector('#vine-external-links');
       const openaiKeyInput = dialog.querySelector('#vine-openai-key');
@@ -6160,6 +6279,10 @@ Respond with a JSON object: {"title": "...", "body": "..."}`;
           setStorage(CONFIG.AUTO_ADVANCE_DELAY_KEY, delaySeconds);
           autoAdvanceDelaySeconds = delaySeconds;
         }
+        let selectedDotMode = 'corner';
+        pageSyncDotModeRadios.forEach((radio) => { if (radio.checked) selectedDotMode = radio.value; });
+        setPageSyncDotMode(selectedDotMode);
+        applyPageSyncDotMode();
         setStorage(CONFIG.EXTERNAL_LINKS_KEY, externalLinksCheckbox.checked);
         externalLinksEnabled = externalLinksCheckbox.checked;
         externalLinksLoaded = true;

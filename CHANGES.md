@@ -1,5 +1,9 @@
 # Amazon Vine Price Display - Change Log
 
+## Version 1.53.23 - Sync Dot Position Setting
+
+- **Feature**: Price Settings gains a "Page sync dot position" choice: bottom-right corner (default) or follow cursor on queue pages. Cursor mode parks the dot just right of the pointer on /vine/vine-items queue pages (and flips left near the edge); everywhere else it stays in the corner.
+
 ## Version 1.53.22 - Adjustable Auto-Advance Delay
 
 - **Feature**: Price Settings gains a "Delay before advancing (seconds)" control for auto-advance (0-10s). Set it low (for example 0.2) to move through all-hidden pages faster, up to 10s to slow down. Blank or 0 restores the random 0.4-1.2s dwell. The usual 1s settle check before the wait still applies.

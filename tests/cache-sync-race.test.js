@@ -108,14 +108,14 @@ function loadUserscriptHarness({ initialRemote = {}, onRequest = null, extraStor
     navigator: { userAgent: 'Node.js' },
     window: {
       addEventListener() { },
-      location: { href: 'https://www.amazon.com/vine/vine-items', hostname: 'www.amazon.com' }
+      location: { href: 'https://www.amazon.com/vine/vine-items?queue=potluck', pathname: '/vine/vine-items', search: '?queue=potluck', hostname: 'www.amazon.com' }
     }
   };
   context.globalThis = context;
 
   const source = fs.readFileSync(SCRIPT_PATH, 'utf8').replace(
     /\n\}\)\(\);\s*$/,
-    '\n;const __testTiles = new Map();\nfunction registerTestTile(asin, opts) { opts = opts || {}; const item = { isConnected: true }; __testTiles.set(asin, item); const st = tileState(item); st.asin = asin; st.hidden = !!opts.hidden; st.isCached = !!opts.isCached; st.noPrice = !!opts.noPrice; tileRegistry.push(item); return item; }\nfunction setTestTileHidden(asin, hidden) { const item = __testTiles.get(asin); if (item) tileState(item).hidden = hidden; }\n;globalThis.__vineTestHooks = { gmFetch, isTileAdvanceSafe, getPageSyncState, isPageSyncCompleteState, registerTestTile, setTestTileHidden, normalizeAutoAdvanceDelaySeconds, autoAdvanceDwellMs, getAutoAdvanceDelaySeconds, readAutoAdvanceStreak, writeAutoAdvanceStreak, getCacheAsync, setCache, setCachedPrice, markItemSeen, mergeCacheEntries, flushCacheUpdates, syncCacheWithSupabase, hasSavedSearchAlertMonitor: typeof startSavedSearchMonitor === \'function\' };\n})();'
+    '\n;const __testTiles = new Map();\nfunction registerTestTile(asin, opts) { opts = opts || {}; const item = { isConnected: true }; __testTiles.set(asin, item); const st = tileState(item); st.asin = asin; st.hidden = !!opts.hidden; st.isCached = !!opts.isCached; st.noPrice = !!opts.noPrice; tileRegistry.push(item); return item; }\nfunction setTestTileHidden(asin, hidden) { const item = __testTiles.get(asin); if (item) tileState(item).hidden = hidden; }\n;globalThis.__vineTestHooks = { gmFetch, isTileAdvanceSafe, getPageSyncState, isPageSyncCompleteState, registerTestTile, setTestTileHidden, normalizePageSyncDotMode, getPageSyncDotMode, setPageSyncDotMode, isPageSyncDotCursorPage, effectivePageSyncDotMode, pageSyncDotCursorPosition, onPageSyncDotPointerMove, normalizeAutoAdvanceDelaySeconds, autoAdvanceDwellMs, getAutoAdvanceDelaySeconds, readAutoAdvanceStreak, writeAutoAdvanceStreak, getCacheAsync, setCache, setCachedPrice, markItemSeen, mergeCacheEntries, flushCacheUpdates, syncCacheWithSupabase, hasSavedSearchAlertMonitor: typeof startSavedSearchMonitor === \'function\' };\n})();'
   );
   vm.runInNewContext(source, context, { filename: SCRIPT_PATH });
   return {
@@ -448,4 +448,63 @@ test('auto-advance delay: saved setting is read back; blank storage uses default
   assert.equal(saved.context.__vineTestHooks.getAutoAdvanceDelaySeconds(), 0.25);
   const fresh = loadUserscriptHarness();
   assert.equal(fresh.context.__vineTestHooks.getAutoAdvanceDelaySeconds(), 0.8);
+});
+
+
+test('sync dot mode: normalization and storage default', () => {
+  const dflt = loadUserscriptHarness();
+  const dh = dflt.context.__vineTestHooks;
+  assert.equal(dh.normalizePageSyncDotMode('cursor'), 'cursor');
+  assert.equal(dh.normalizePageSyncDotMode('corner'), 'corner');
+  assert.equal(dh.normalizePageSyncDotMode('bogus'), 'corner');
+  assert.equal(dh.normalizePageSyncDotMode(undefined), 'corner');
+  assert.equal(dh.getPageSyncDotMode(), 'corner', 'no saved setting = corner');
+
+  const saved = loadUserscriptHarness({ extraStorage: [['vine_page_sync_dot_mode', 'cursor']] });
+  assert.equal(saved.context.__vineTestHooks.getPageSyncDotMode(), 'cursor');
+
+  dh.setPageSyncDotMode('cursor');
+  assert.equal(dflt.storage.get('vine_page_sync_dot_mode'), 'cursor');
+  assert.equal(dh.getPageSyncDotMode(), 'cursor');
+  dh.setPageSyncDotMode('bogus');
+  assert.equal(dh.getPageSyncDotMode(), 'corner', 'invalid set normalizes to corner');
+});
+
+test('sync dot mode: cursor only applies on vine-items queue pages', () => {
+  const harness = loadUserscriptHarness({
+    extraStorage: [['vine_page_sync_dot_mode', 'cursor']]
+  });
+  const hooks = harness.context.__vineTestHooks;
+  // Harness location is /vine/vine-items (queue page shape).
+  assert.equal(hooks.isPageSyncDotCursorPage(), true);
+  assert.equal(hooks.effectivePageSyncDotMode(), 'cursor');
+
+  harness.context.window.location.pathname = '/vine/account';
+  assert.equal(hooks.isPageSyncDotCursorPage(), false);
+  assert.equal(hooks.effectivePageSyncDotMode(), 'corner',
+    'non-queue pages stay in the corner even in cursor mode');
+
+  harness.context.window.location.pathname = '/vine/vine-items';
+  hooks.setPageSyncDotMode('corner');
+  assert.equal(hooks.effectivePageSyncDotMode(), 'corner');
+});
+
+test('sync dot cursor position: right of pointer, flips at edge, clamps', () => {
+  const hooks = loadUserscriptHarness().context.__vineTestHooks;
+  const pos = hooks.pageSyncDotCursorPosition;
+  const xy = (r) => ({ x: r.x, y: r.y });
+  assert.deepEqual(xy(pos(100, 100, 1000, 800)), { x: 118, y: 93 });
+  assert.deepEqual(xy(pos(990, 100, 1000, 800)), { x: 958, y: 93 },
+    'near right edge flips to the left of the pointer');
+  assert.deepEqual(xy(pos(100, 2, 1000, 800)), { x: 118, y: 8 }, 'clamped to top margin');
+  assert.deepEqual(xy(pos(100, 795, 1000, 800)), { x: 118, y: 778 }, 'clamped to bottom margin');
+  assert.deepEqual(xy(pos(2, 100, 1000, 800)), { x: 20, y: 93 }, 'left edge keeps the right offset');
+});
+
+test('sync dot pointer handler: records pointer, never throws on junk events', () => {
+  const hooks = loadUserscriptHarness().context.__vineTestHooks;
+  assert.doesNotThrow(() => hooks.onPageSyncDotPointerMove(null));
+  assert.doesNotThrow(() => hooks.onPageSyncDotPointerMove({}));
+  assert.doesNotThrow(() => hooks.onPageSyncDotPointerMove({ clientX: 'x', clientY: 1 }));
+  assert.doesNotThrow(() => hooks.onPageSyncDotPointerMove({ clientX: 10, clientY: 20 }));
 });
