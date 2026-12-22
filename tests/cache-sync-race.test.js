@@ -115,7 +115,7 @@ function loadUserscriptHarness({ initialRemote = {}, onRequest = null, extraStor
 
   const source = fs.readFileSync(SCRIPT_PATH, 'utf8').replace(
     /\n\}\)\(\);\s*$/,
-    '\n;const __testTiles = new Map();\nfunction registerTestTile(asin, opts) { opts = opts || {}; const item = { isConnected: true }; __testTiles.set(asin, item); const st = tileState(item); st.asin = asin; st.hidden = !!opts.hidden; st.isCached = !!opts.isCached; st.noPrice = !!opts.noPrice; tileRegistry.push(item); return item; }\nfunction setTestTileHidden(asin, hidden) { const item = __testTiles.get(asin); if (item) tileState(item).hidden = hidden; }\n;globalThis.__vineTestHooks = { gmFetch, isTileAdvanceSafe, getPageSyncState, isPageSyncCompleteState, registerTestTile, setTestTileHidden, normalizePageSyncDotMode, getPageSyncDotMode, setPageSyncDotMode, isPageSyncDotCursorPage, effectivePageSyncDotMode, pageSyncDotCursorPosition, onPageSyncDotPointerMove, normalizeAutoAdvanceDelaySeconds, autoAdvanceDwellMs, getAutoAdvanceDelaySeconds, readAutoAdvanceStreak, writeAutoAdvanceStreak, getCacheAsync, setCache, setCachedPrice, markItemSeen, mergeCacheEntries, flushCacheUpdates, syncCacheWithSupabase, hasSavedSearchAlertMonitor: typeof startSavedSearchMonitor === \'function\' };\n})();'
+    '\n;const __testTiles = new Map();\nfunction registerTestTile(asin, opts) { opts = opts || {}; const item = { isConnected: true }; __testTiles.set(asin, item); const st = tileState(item); st.asin = asin; st.hidden = !!opts.hidden; st.isCached = !!opts.isCached; st.noPrice = !!opts.noPrice; tileRegistry.push(item); return item; }\nfunction setTestTileHidden(asin, hidden) { const item = __testTiles.get(asin); if (item) tileState(item).hidden = hidden; }\n;globalThis.__vineTestHooks = { gmFetch, isTileAdvanceSafe, getPageSyncState, isPageSyncCompleteState, registerTestTile, setTestTileHidden, settingsFormValuesEqual, refreshSaveButtonState, normalizePageSyncDotMode, getPageSyncDotMode, setPageSyncDotMode, isPageSyncDotCursorPage, effectivePageSyncDotMode, pageSyncDotCursorPosition, onPageSyncDotPointerMove, normalizeAutoAdvanceDelaySeconds, autoAdvanceDwellMs, getAutoAdvanceDelaySeconds, readAutoAdvanceStreak, writeAutoAdvanceStreak, getCacheAsync, setCache, setCachedPrice, markItemSeen, mergeCacheEntries, flushCacheUpdates, syncCacheWithSupabase, hasSavedSearchAlertMonitor: typeof startSavedSearchMonitor === \'function\' };\n})();'
   );
   vm.runInNewContext(source, context, { filename: SCRIPT_PATH });
   return {
@@ -507,4 +507,51 @@ test('sync dot pointer handler: records pointer, never throws on junk events', (
   assert.doesNotThrow(() => hooks.onPageSyncDotPointerMove({}));
   assert.doesNotThrow(() => hooks.onPageSyncDotPointerMove({ clientX: 'x', clientY: 1 }));
   assert.doesNotThrow(() => hooks.onPageSyncDotPointerMove({ clientX: 10, clientY: 20 }));
+});
+
+
+test('save button state: yellow+enabled only when dirty, disabled when clean', () => {
+  const hooks = loadUserscriptHarness().context.__vineTestHooks;
+  const toggled = [];
+  const button = {
+    disabled: false,
+    textContent: '',
+    title: '',
+    classList: { toggle: (cls, on) => toggled.push([cls, on]) }
+  };
+  // Clean: disabled, no dirty class, plain label.
+  assert.equal(hooks.refreshSaveButtonState(button, false), false);
+  assert.equal(button.disabled, true);
+  assert.equal(button.textContent, 'Save Settings');
+  assert.deepEqual(toggled, [['vine-btn-dirty', false]]);
+  // Dirty: enabled, dirty class, dotted label.
+  assert.equal(hooks.refreshSaveButtonState(button, true), true);
+  assert.equal(button.disabled, false);
+  assert.equal(button.textContent, 'Save Settings •');
+  assert.deepEqual(toggled[1], ['vine-btn-dirty', true]);
+  assert.match(button.title, /unsaved/);
+  // No button yet (very early calls): reports the flag, never throws.
+  assert.equal(hooks.refreshSaveButtonState(null, true), true);
+  assert.equal(hooks.refreshSaveButtonState(undefined, false), false);
+});
+
+test('save button state: form value equality is exact per field', () => {
+  const hooks = loadUserscriptHarness().context.__vineTestHooks;
+  const eq = hooks.settingsFormValuesEqual;
+  const base = {
+    greenMin: 90, yellowMin: 50, redMax: 49.99,
+    autoAdvance: false, autoAdvanceDelay: null, pageSyncDotMode: 'corner',
+    infiniteScroll: false, externalLinks: true, aiProvider: 'openai',
+    openaiKey: '', openaiModel: 'gpt-4o-mini'
+  };
+  assert.equal(eq(base, { ...base }), true, 'identical snapshot: clean');
+  assert.equal(eq(base, { ...base, greenMin: 91 }), false, 'threshold edit: dirty');
+  assert.equal(eq(base, { ...base, autoAdvance: true }), false, 'toggle: dirty');
+  assert.equal(eq(base, { ...base, autoAdvanceDelay: 0.2 }), false, 'delay edit: dirty');
+  assert.equal(eq(base, { ...base, pageSyncDotMode: 'cursor' }), false, 'dot mode: dirty');
+  assert.equal(eq(base, { ...base, openaiKey: 'sk-x' }), false, 'key edit: dirty');
+  assert.equal(eq(base, { ...base, greenMin: NaN }), false, 'NaN vs number differs');
+  assert.equal(eq(null, base), false);
+  assert.equal(eq(base, null), false);
+  assert.equal(eq(null, null), true, 'both missing match (a === b)');
 });
